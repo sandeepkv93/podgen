@@ -1,0 +1,12 @@
+pydub>=0.25.1
+requests>=2.31.0
+click>=8.1.0
+tqdm>=4.66.0
+elevenlabs>=0.2.26
+TTS>=0.19.0
+bark>=1.0.0
+numpy>=1.24.0
+librosa>=0.10.0
+ffmpeg-python>=0.2.0
+mutagen>=1.47.0
+python-dotenv>=1.0.0
