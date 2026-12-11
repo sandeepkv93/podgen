@@ -119,6 +119,9 @@ venv.bak/
 .dmypy.json
 dmypy.json
 
+# ruff
+.ruff_cache/
+
 # Pyre type checker
 .pyre/
 
@@ -155,14 +158,17 @@ output_*.mp3
 output_*.wav
 
 # Script analysis exports
-*.json
 script_analysis.json
 export_*.json
+!tests/fixtures/**/*.json
 
 # Music/audio assets (if large)
 assets/audio/
 music/
 sounds/
+
+# PodGen cache
+.podgen_cache/
 
 # TTS model cache (Coqui/Bark)
 .cache/
