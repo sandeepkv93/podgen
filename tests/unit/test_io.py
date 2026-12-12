@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import shutil
@@ -13,7 +14,7 @@ import pytest
 import soundfile as sf
 
 from podgen.audio.buffer import AudioBuffer
-from podgen.audio.io import export_audio, load_audio
+from podgen.audio.io import _iso639_2_language, export_audio, load_audio
 from podgen.exceptions import AudioExportError, AudioProcessingError, MissingDependencyError
 from podgen.models import ChapterMarker, EpisodeMetadata
 
@@ -155,6 +156,88 @@ class TestExportAudioNoFFmpeg:
             export_audio(buf, tmp_path / "episode.aac")
 
 
+class TestIso6392Language:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("en", "eng"),
+            ("en-US", "eng"),
+            ("en_US", "eng"),
+            ("en_GB.UTF-8", "eng"),
+            ("es", "spa"),
+            ("es-419", "spa"),
+            ("zh", "zho"),
+            ("zh-Hans-CN", "zho"),
+            ("fr", "fra"),
+            ("de", "deu"),
+            ("ja", "jpn"),
+            ("ko", "kor"),
+            ("pt", "por"),
+            ("hi", "hin"),
+            ("ar", "ara"),
+            ("ru", "rus"),
+            ("it", "ita"),
+            ("nl", "nld"),
+            ("pl", "pol"),
+            ("sv", "swe"),
+            ("tr", "tur"),
+            ("vi", "vie"),
+            ("uk", "ukr"),
+            ("id", "ind"),
+            ("English", "eng"),
+            ("Spanish", "spa"),
+            ("fra", "fra"),
+            ("ENG", "eng"),
+            ("deu-AT", "deu"),
+            ("", None),
+            ("   ", None),
+            ("123", None),
+            ("en1", None),
+            ("x", None),
+            ("xx", None),
+            ("invalid-language", None),
+        ],
+    )
+    def test_iso639_2_language_normalization(self, raw: str, expected: str | None) -> None:
+        assert _iso639_2_language(raw) == expected
+
+    def test_export_audio_m4a_passes_stream_language_flag_to_ffmpeg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                captured_cmds.append(cmd)
+                self.stdin = io.BytesIO()
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+                Path(cmd[-1]).write_bytes(b"fake-m4a")
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def kill(self) -> None:
+                pass
+
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+        )
+        monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: _FakeProc(cmd))
+
+        buf = _sine_buf(duration_s=0.1)
+        export_audio(buf, tmp_path / "en_us.m4a", metadata=EpisodeMetadata(language="en-US"))
+        export_audio(buf, tmp_path / "bad.m4a", metadata=EpisodeMetadata(language="invalid"))
+        export_audio(buf, tmp_path / "track.mp3", metadata=EpisodeMetadata(language="en"))
+
+        assert len(captured_cmds) == 3
+        cmd_en_us, cmd_bad, cmd_mp3 = captured_cmds
+        idx = cmd_en_us.index("-metadata:s:a:0")
+        assert cmd_en_us[idx + 1] == "language=eng"
+        assert "-metadata:s:a:0" not in cmd_bad
+        assert "-metadata:s:a:0" not in cmd_mp3
+
+
 @pytest.mark.ffmpeg
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not on PATH")
 class TestLiveFFmpegExportAndProbe:
@@ -290,3 +373,27 @@ class TestLiveFFmpegExportAndProbe:
         assert tags.get("title") == "Ep #1: Fractional Chapters"
         assert tags.get("artist") == "Host"
         assert tags.get("album") == "PodGen"
+
+    @pytest.mark.parametrize(
+        ("lang", "expected_iso3"),
+        [
+            ("en", "eng"),
+            ("es", "spa"),
+            ("en-US", "eng"),
+            ("zh", "zho"),
+            ("fra", "fra"),
+        ],
+    )
+    def test_m4a_preserves_stream_language_tag(
+        self, tmp_path: Path, lang: str, expected_iso3: str
+    ) -> None:
+        buf = _sine_buf(duration_s=0.5, sample_rate=44100, channels=1, amplitude=0.25)
+        out_path = tmp_path / f"lang_{lang}.m4a"
+        export_audio(buf, out_path, metadata=EpisodeMetadata(title="Lang Test", language=lang))
+
+        probe = _ffprobe_inspect(out_path)
+        streams = probe.get("streams")
+        assert isinstance(streams, list) and streams
+        stream_tags = streams[0].get("tags")
+        assert isinstance(stream_tags, dict)
+        assert stream_tags.get("language") == expected_iso3

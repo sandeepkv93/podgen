@@ -30,6 +30,148 @@ _OPUS_SUPPORTED_RATES: frozenset[int] = frozenset({8000, 12000, 16000, 24000, 48
 _STREAM_CHUNK_BYTES: int = 1024 * 1024
 _FFMPEG_TIMEOUT_S: float = 300.0
 
+_ISO639_1_TO_2: dict[str, str] = {
+    "ar": "ara",
+    "bn": "ben",
+    "bg": "bul",
+    "ca": "cat",
+    "cs": "ces",
+    "cy": "cym",
+    "da": "dan",
+    "de": "deu",
+    "el": "ell",
+    "en": "eng",
+    "es": "spa",
+    "et": "est",
+    "fa": "fas",
+    "fi": "fin",
+    "fr": "fra",
+    "ga": "gle",
+    "gu": "guj",
+    "he": "heb",
+    "hi": "hin",
+    "hr": "hrv",
+    "hu": "hun",
+    "id": "ind",
+    "is": "isl",
+    "it": "ita",
+    "ja": "jpn",
+    "kn": "kan",
+    "ko": "kor",
+    "lt": "lit",
+    "lv": "lav",
+    "ml": "mal",
+    "mr": "mar",
+    "ms": "msa",
+    "nb": "nob",
+    "nl": "nld",
+    "nn": "nno",
+    "no": "nor",
+    "pa": "pan",
+    "pl": "pol",
+    "pt": "por",
+    "ro": "ron",
+    "ru": "rus",
+    "sk": "slk",
+    "sl": "slv",
+    "sr": "srp",
+    "sv": "swe",
+    "sw": "swa",
+    "ta": "tam",
+    "te": "tel",
+    "th": "tha",
+    "tl": "tgl",
+    "tr": "tur",
+    "uk": "ukr",
+    "ur": "urd",
+    "vi": "vie",
+    "zh": "zho",
+}
+
+_LANGUAGE_NAME_TO_ISO639_2: dict[str, str] = {
+    "arabic": "ara",
+    "bengali": "ben",
+    "bulgarian": "bul",
+    "catalan": "cat",
+    "chinese": "zho",
+    "croatian": "hrv",
+    "czech": "ces",
+    "danish": "dan",
+    "dutch": "nld",
+    "english": "eng",
+    "estonian": "est",
+    "finnish": "fin",
+    "french": "fra",
+    "german": "deu",
+    "greek": "ell",
+    "gujarati": "guj",
+    "hebrew": "heb",
+    "hindi": "hin",
+    "hungarian": "hun",
+    "icelandic": "isl",
+    "indonesian": "ind",
+    "irish": "gle",
+    "italian": "ita",
+    "japanese": "jpn",
+    "kannada": "kan",
+    "korean": "kor",
+    "latvian": "lav",
+    "lithuanian": "lit",
+    "malay": "msa",
+    "malayalam": "mal",
+    "mandarin": "zho",
+    "marathi": "mar",
+    "norwegian": "nor",
+    "persian": "fas",
+    "polish": "pol",
+    "portuguese": "por",
+    "punjabi": "pan",
+    "romanian": "ron",
+    "russian": "rus",
+    "serbian": "srp",
+    "slovak": "slk",
+    "slovenian": "slv",
+    "spanish": "spa",
+    "swahili": "swa",
+    "swedish": "swe",
+    "tagalog": "tgl",
+    "tamil": "tam",
+    "telugu": "tel",
+    "thai": "tha",
+    "turkish": "tur",
+    "ukrainian": "ukr",
+    "urdu": "urd",
+    "vietnamese": "vie",
+    "welsh": "cym",
+}
+
+
+def _iso639_2_language(lang: str) -> str | None:
+    """Normalize a BCP-47/POSIX tag or language name to an ISO 639-2/T 3-letter code."""
+    if not isinstance(lang, str):
+        return None
+    cleaned = lang.strip()
+    if not cleaned:
+        return None
+
+    # Strip POSIX codeset/modifier suffixes (e.g. 'en_US.UTF-8', 'sr_RS@latin').
+    base = cleaned.split(".", 1)[0].split("@", 1)[0].strip()
+    if not base:
+        return None
+
+    lowered = base.lower()
+    if lowered in _LANGUAGE_NAME_TO_ISO639_2:
+        return _LANGUAGE_NAME_TO_ISO639_2[lowered]
+
+    primary = lowered.replace("_", "-").split("-", 1)[0].strip()
+    if primary in _ISO639_1_TO_2:
+        return _ISO639_1_TO_2[primary]
+    if primary in _LANGUAGE_NAME_TO_ISO639_2:
+        return _LANGUAGE_NAME_TO_ISO639_2[primary]
+    if len(primary) == 3 and primary.isascii() and primary.isalpha():
+        return primary
+    return None
+
 
 def _missing_ffmpeg_message(action: str, *, suggest_native: bool = False) -> str:
     msg = (
@@ -379,6 +521,11 @@ def _export_via_ffmpeg(
     try:
         meta_path.write_text(meta_content, encoding="utf-8")
         chapter_map_args = [] if fmt == "opus" else ["-map_chapters", "1"]
+        stream_lang_args: list[str] = []
+        if fmt == "m4a" and metadata is not None and metadata.language:
+            iso3 = _iso639_2_language(metadata.language)
+            if iso3 is not None:
+                stream_lang_args = ["-metadata:s:a:0", f"language={iso3}"]
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -399,6 +546,7 @@ def _export_via_ffmpeg(
             "-map_metadata",
             "1",
             *chapter_map_args,
+            *stream_lang_args,
             *codec_args,
             str(tmp_out),
         ]
