@@ -477,3 +477,49 @@ def test_cached_prompt_and_cached_anchor_and_save_and_close(tmp_path: Path) -> N
     assert len(provider.list_presets()) == 17
     provider.close()
     assert provider._model is None
+
+
+def test_init_rejects_cpu_float16_preload_without_torch_or_loader(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    loader_called = False
+    is_avail_called = False
+    import_torch_called = False
+
+    def fail_loader(**_: Any) -> OmniVoiceModelProtocol:
+        nonlocal loader_called
+        loader_called = True
+        return _MockOmniVoiceModel()
+
+    def fail_is_available(cls: type[OmniVoiceProvider]) -> bool:
+        nonlocal is_avail_called
+        is_avail_called = True
+        return False
+
+    def fail_import_torch() -> Any:
+        nonlocal import_torch_called
+        import_torch_called = True
+        raise AssertionError("_import_torch should not be called when device != 'auto'")
+
+    monkeypatch.setattr(OmniVoiceProvider, "is_available", classmethod(fail_is_available))
+    monkeypatch.setattr("podgen.tts.omnivoice._import_torch", fail_import_torch)
+
+    for dev, dt in (("cpu", "float16"), (" CPU ", " FLOAT16 ")):
+        with pytest.raises(ConfigurationError, match="CPU"):
+            OmniVoiceProvider(device=dev, dtype=dt, model_loader=fail_loader)
+
+    assert loader_called is False
+    assert is_avail_called is False
+    assert import_torch_called is False
+
+    # Valid explicit device/dtype combinations also avoid importing torch in __init__
+    cpu_ok = OmniVoiceProvider(device="cpu", dtype="float32", model_loader=fail_loader)
+    assert cpu_ok._device == "cpu"
+    assert import_torch_called is False
+
+    with caplog.at_level(logging.WARNING):
+        mps_warn = OmniVoiceProvider(device="mps", dtype="float16", model_loader=fail_loader)
+    assert mps_warn._device == "mps"
+    assert "#172" in caplog.text
+    assert import_torch_called is False

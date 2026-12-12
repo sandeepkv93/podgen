@@ -280,6 +280,8 @@ class OmniVoiceProvider:
         self._model_id = model_id.strip()
         self._device = device.strip().lower()
         self._dtype = dtype.strip().lower()
+        if self._device != "auto":
+            resolve_device_and_dtype(self._device, self._dtype)
         self._asr_model = asr_model
         self._asr_device = asr_device
         self._num_step = int(num_step)
@@ -377,6 +379,8 @@ class OmniVoiceProvider:
             _check_tn_available(None)
 
         if self._model_loader is not None:
+            if self._device != "auto":
+                resolve_device_and_dtype(self._device, self._dtype)
             loader_kwargs: dict[str, Any] = {
                 "model_id": self._model_id,
                 "device": self._device,

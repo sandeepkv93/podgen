@@ -281,3 +281,60 @@ def test_chunk_long_text_ascii_unmatched_and_nested_brackets() -> None:
     assert "[unmatched" in joined
     assert "[[laughter]" in joined
     assert "[a[b]" in joined
+
+
+def test_chunk_long_text_unmatched_and_long_bracketed_prose_en() -> None:
+    # Unmatched '[' before '[laughter]' must never jump to distant ']'
+    unmatched_then_tag = "Hello [typo " + " ".join(f"w{i}" for i in range(60)) + " [laughter] end."
+    chunks_unmatched = chunk_long_text(unmatched_then_tag, max_words=35)
+    assert len(chunks_unmatched) >= 2
+    for chunk in chunks_unmatched:
+        assert count_words(chunk) <= 35
+    assert "[laughter]" in " ".join(chunks_unmatched)
+
+    # Unmatched '[' before '[B EY1 S]' keeps CMU bracket atomic while splitting prose
+    unmatched_then_cmu = "Hello [typo " + " ".join(f"w{i}" for i in range(60)) + " [B EY1 S] end."
+    chunks_cmu = chunk_long_text(unmatched_then_cmu, max_words=35)
+    assert len(chunks_cmu) >= 2
+    for chunk in chunks_cmu:
+        assert count_words(chunk) <= 35
+    assert "[B EY1 S]" in " ".join(chunks_cmu)
+
+    # Closed long bracketed prose splits cleanly instead of forming an oversized block
+    closed_prose = "[typo " + " ".join(f"w{i}" for i in range(60)) + "] end."
+    chunks_closed = chunk_long_text(closed_prose, max_words=35)
+    assert len(chunks_closed) >= 2
+    for chunk in chunks_closed:
+        assert count_words(chunk) <= 35
+    assert "w59]" in " ".join(chunks_closed)
+
+    # Direct tokenizer check: valid atomic spans stay 1 token; prose splits
+    ws_tokens = _tokenize_protected_whitespace(
+        "Hello [typo w0 w1] [laughter] [dissatisfaction-hnn] [ZHONG1] [B EY1 S]"
+    )
+    assert "[laughter]" in ws_tokens
+    assert "[dissatisfaction-hnn]" in ws_tokens
+    assert "[ZHONG1]" in ws_tokens
+    assert "[B EY1 S]" in ws_tokens
+    assert "[typo" in ws_tokens
+    assert "w0" in ws_tokens
+
+
+def test_chunk_long_text_cjk_long_bracketed_prose_preserves_atomic_tags() -> None:
+    cjk_prose = (
+        "[typo " + "\u4eca\u5929" * 40 + "] [laughter] [B EY1 S] [ZHONG1] \u7ed3\u675f\u3002"
+    )
+    chunks = chunk_long_text(cjk_prose, max_cjk_chars=65)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert count_cjk_chars(chunk) <= 65
+    rejoined = "".join(chunks)
+    assert "[laughter]" in rejoined
+    assert "[B EY1 S]" in rejoined
+    assert "[ZHONG1]" in rejoined
+
+    cjk_tokens = _tokenize_cjk_atomic(cjk_prose)
+    assert "[laughter]" in cjk_tokens
+    assert "[B EY1 S]" in cjk_tokens
+    assert "[ZHONG1]" in cjk_tokens
+    assert "[" in cjk_tokens

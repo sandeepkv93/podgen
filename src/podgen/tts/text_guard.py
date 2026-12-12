@@ -155,8 +155,18 @@ def strip_bracket_tags(text: str) -> str:
     return " ".join(BRACKET_SPAN_RE.sub(" ", text).split()).strip()
 
 
+def _is_atomic_bracket_span(span: str) -> bool:
+    """Return True if ``span`` is a whitespace/CJK-free tag or a valid CMU ARPAbet bracket."""
+    if is_valid_cmu_bracket(span):
+        return True
+    return not any(ch.isspace() for ch in span) and CJK_RE.search(span) is None
+
+
 def _plain_for_metrics(text: str) -> str:
-    return BRACKET_SPAN_RE.sub(" ", text).strip()
+    return BRACKET_SPAN_RE.sub(
+        lambda m: " " if _is_atomic_bracket_span(m.group(0)) else m.group(0),
+        text,
+    ).strip()
 
 
 def is_cjk_text(text: str) -> bool:
@@ -237,7 +247,8 @@ def _exceeds_anchor_bounds(text: str) -> bool:
 def _protected_intervals(text: str) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
     for m in BRACKET_SPAN_RE.finditer(text):
-        intervals.append((m.start(), m.end()))
+        if _is_atomic_bracket_span(m.group(0)):
+            intervals.append((m.start(), m.end()))
     for m in PINYIN_SPAN_RE.finditer(text):
         intervals.append((m.start(), m.end()))
     intervals.sort()
@@ -285,7 +296,7 @@ def _fits_limit(text: str, *, use_cjk: bool, max_words: int, max_cjk_chars: int)
 
 
 def _tokenize_protected_whitespace(text: str) -> list[str]:
-    """Split on whitespace while keeping ``[...]`` spans and pinyin tokens intact."""
+    """Split on whitespace while keeping atomic ``[...]`` spans intact."""
     tokens: list[str] = []
     i = 0
     n = len(text)
@@ -297,9 +308,9 @@ def _tokenize_protected_whitespace(text: str) -> list[str]:
         start = i
         while i < n and not text[i].isspace():
             if text[i] == "[":
-                close = text.find("]", i + 1)
-                if close != -1:
-                    i = close + 1
+                m_br = BRACKET_SPAN_RE.match(text, i)
+                if m_br is not None and _is_atomic_bracket_span(m_br.group(0)):
+                    i = m_br.end()
                     continue
             i += 1
         tokens.append(text[start:i])
@@ -307,7 +318,7 @@ def _tokenize_protected_whitespace(text: str) -> list[str]:
 
 
 def _tokenize_cjk_atomic(text: str) -> list[str]:
-    """Tokenize CJK-heavy text without splitting ``[...]`` spans or ``[A-Za-z]+[1-5]`` pinyin."""
+    """Tokenize CJK-heavy text without splitting atomic ``[...]`` spans or ``[A-Za-z]+[1-5]`` pinyin."""
     tokens: list[str] = []
     i = 0
     n = len(text)
@@ -317,7 +328,7 @@ def _tokenize_cjk_atomic(text: str) -> list[str]:
             continue
         if text[i] == "[":
             m_br = BRACKET_SPAN_RE.match(text, i)
-            if m_br is not None:
+            if m_br is not None and _is_atomic_bracket_span(m_br.group(0)):
                 tokens.append(m_br.group(0))
                 i = m_br.end()
                 continue
