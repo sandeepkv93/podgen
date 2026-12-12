@@ -237,6 +237,47 @@ class TestIso6392Language:
         assert "-metadata:s:a:0" not in cmd_bad
         assert "-metadata:s:a:0" not in cmd_mp3
 
+    def test_export_audio_strips_nul_bytes_and_skips_ffmetadata_file_for_vorbis(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                captured_cmds.append(cmd)
+                self.stdin = io.BytesIO()
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+                Path(cmd[-1]).write_bytes(b"fake-out")
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def kill(self) -> None:
+                pass
+
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+        )
+        monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: _FakeProc(cmd))
+
+        buf = _sine_buf(duration_s=0.2)
+        meta = EpisodeMetadata(title="Meta\x00Title\\", author="Host\\")
+        chapters = (ChapterMarker(index=0, title="Ch\x001\\", start_s=0.0, end_s=0.2),)
+        export_audio(buf, tmp_path / "out.opus", metadata=meta, chapters=chapters)
+        export_audio(buf, tmp_path / "out.mp3", metadata=meta, chapters=chapters)
+
+        cmd_opus, cmd_mp3 = captured_cmds
+        assert "-map_chapters" not in cmd_opus
+        assert "-map_metadata" not in cmd_opus
+        assert "title=MetaTitle\\" in cmd_opus
+        assert "artist=Host\\" in cmd_opus
+        assert "CHAPTER001NAME=Ch1\\" in cmd_opus
+        assert "-map_chapters" in cmd_mp3
+        assert "-map_metadata" not in cmd_mp3
+        assert "-metadata:c:0" in cmd_mp3
+        assert "title=Ch1\\" in cmd_mp3
+
 
 @pytest.mark.ffmpeg
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not on PATH")
@@ -397,3 +438,63 @@ class TestLiveFFmpegExportAndProbe:
         stream_tags = streams[0].get("tags")
         assert isinstance(stream_tags, dict)
         assert stream_tags.get("language") == expected_iso3
+
+    @pytest.mark.parametrize("ext", ["mp3", "m4a", "opus", "ogg", "flac"])
+    def test_trailing_backslash_metadata_no_swallowing_all_5_formats(
+        self, tmp_path: Path, ext: str
+    ) -> None:
+        """Regression test for FFmpeg 6.1.1 ffmetadec trailing-backslash tag swallowing."""
+        buf = _sine_buf(duration_s=1.0, sample_rate=44100, channels=2, amplitude=0.25)
+        meta = EpisodeMetadata(
+            title="MetaTitle\\",
+            author="MetaAuthor\\",
+            show="MetaShow\\",
+            description="MetaDesc = ; # \\ \nLine2\\",
+            language="en",
+            date="2026-12-12",
+        )
+        chapters = (ChapterMarker(index=0, title="Intro", start_s=0.0, end_s=1.0),)
+        out_path = tmp_path / f"trailing_meta.{ext}"
+        export_audio(buf, out_path, metadata=meta, chapters=chapters)
+
+        probe = _ffprobe_inspect(out_path)
+        fmt_tags = (probe.get("format") or {}).get("tags")  # type: ignore[union-attr]
+        stream_tags = probe["streams"][0].get("tags")  # type: ignore[index]
+        tags = fmt_tags if (isinstance(fmt_tags, dict) and "title" in fmt_tags) else stream_tags
+        assert isinstance(tags, dict)
+        assert tags.get("title") == "MetaTitle\\"
+        assert tags.get("artist") == "MetaAuthor\\"
+        assert tags.get("album") == "MetaShow\\"
+        assert tags.get("comment") == "MetaDesc = ; # \\ \nLine2\\"
+        assert tags.get("date") == "2026-12-12"
+        if ext == "m4a":
+            assert isinstance(stream_tags, dict)
+            assert stream_tags.get("language") == "eng"
+        else:
+            assert tags.get("language") == "en"
+
+    @pytest.mark.parametrize("ext", ["opus", "ogg", "flac", "mp3", "m4a"])
+    def test_trailing_backslash_chapters_preserved_without_corruption(
+        self, tmp_path: Path, ext: str
+    ) -> None:
+        """Regression test for trailing backslashes in Vorbis/ID3/MP4 chapter titles."""
+        buf = _sine_buf(duration_s=3.0, sample_rate=48000, channels=2, amplitude=0.25)
+        meta = EpisodeMetadata(title="Ep\\", author="Host\\", show="Show\\")
+        chapters = (
+            ChapterMarker(index=0, title="EndsWithBackslash\\", start_s=0.0, end_s=0.5),
+            ChapterMarker(index=1, title="DoubleBackslash\\\\", start_s=0.5, end_s=1.5),
+            ChapterMarker(index=2, title="Next = ; # \\ Chapter", start_s=1.5, end_s=3.0),
+        )
+        out_path = tmp_path / f"trailing_chapters.{ext}"
+        export_audio(buf, out_path, metadata=meta, chapters=chapters)
+
+        probe = _ffprobe_inspect(out_path)
+        probe_chapters = probe.get("chapters")
+        assert isinstance(probe_chapters, list)
+        assert len(probe_chapters) == 3
+
+        for exp, got in zip(chapters, probe_chapters, strict=True):
+            assert got["tags"]["title"] == exp.title
+            assert abs(float(got["start_time"]) - exp.start_s) <= 0.05
+            if ext != "opus":
+                assert abs(float(got["end_time"]) - exp.end_s) <= 0.05

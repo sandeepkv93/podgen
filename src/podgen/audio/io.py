@@ -374,11 +374,9 @@ def load_audio(
     return buf
 
 
-def _escape_ffmetadata(value: str) -> str:
-    text = value.replace("\\", "\\\\")
-    for ch in ("=", ";", "#"):
-        text = text.replace(ch, "\\" + ch)
-    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\\n")
+def _clean_cli_metadata_value(value: str) -> str:
+    """Normalize line endings and strip embedded NUL bytes for safe CLI metadata argv."""
+    return value.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _format_vorbis_timestamp(seconds: float) -> str:
@@ -392,13 +390,35 @@ def _format_vorbis_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{sec:02d}.{ms:03d}"
 
 
-def _build_ffmetadata(
+def _build_ffmetadata(chapters: Sequence[ChapterMarker]) -> str:
+    """Build FFMETADATA1 [CHAPTER] timing blocks for MP3/M4A containers.
+
+    Global tags and chapter titles are passed via direct ``-metadata`` CLI arguments
+    to avoid FFmpeg 6.x ``ffmetadec`` trailing-backslash line-continuation bugs.
+    """
+    lines: list[str] = [";FFMETADATA1"]
+    for ch in chapters:
+        start_ms = max(0, round(ch.start_s * 1000.0))
+        end_ms = max(start_ms, round(ch.end_s * 1000.0))
+        lines.extend(
+            [
+                "",
+                "[CHAPTER]",
+                "TIMEBASE=1/1000",
+                f"START={start_ms}",
+                f"END={end_ms}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _build_ffmpeg_metadata_args(
     *,
     fmt: str,
     metadata: EpisodeMetadata | None,
     chapters: Sequence[ChapterMarker],
-) -> str:
-    lines: list[str] = [";FFMETADATA1"]
+) -> list[str]:
+    args: list[str] = []
     if metadata is not None:
         meta_pairs: tuple[tuple[str, str | None], ...] = (
             ("title", metadata.title),
@@ -409,33 +429,39 @@ def _build_ffmetadata(
             ("language", metadata.language),
         )
         for key, val in meta_pairs:
-            if val:
-                lines.append(f"{key}={_escape_ffmetadata(val)}")
+            if val is not None:
+                cleaned = _clean_cli_metadata_value(val)
+                if cleaned:
+                    args.extend(["-metadata", f"{key}={cleaned}"])
+
+        if fmt == "m4a" and metadata.language:
+            iso3 = _iso639_2_language(metadata.language)
+            if iso3 is not None:
+                args.extend(["-metadata:s:a:0", f"language={iso3}"])
 
     # FLAC, OGG Vorbis, and Opus read Vorbis CHAPTERxxx/CHAPTERxxxNAME comments deterministically
-    # in FFmpeg 6.x. For Opus, emitting only Vorbis comments (omitting [CHAPTER] blocks and
-    # -map_chapters) avoids oggenc's av_rescale_rnd +1.000s rounding bug on >=500ms timestamps.
+    # in FFmpeg 6.x. Passing them via CLI -metadata avoids FFMETADATA1 line-continuation bugs
+    # on trailing backslashes and avoids oggenc's +1.000s rounding bug on [CHAPTER] blocks.
     if chapters and fmt in ("flac", "ogg", "opus"):
         for idx, ch in enumerate(chapters, start=1):
-            lines.append(f"CHAPTER{idx:03d}={_format_vorbis_timestamp(ch.start_s)}")
-            lines.append(f"CHAPTER{idx:03d}NAME={_escape_ffmetadata(ch.title)}")
-
-    if fmt != "opus":
-        for ch in chapters:
-            start_ms = max(0, round(ch.start_s * 1000.0))
-            end_ms = max(start_ms, round(ch.end_s * 1000.0))
-            lines.extend(
+            args.extend(
                 [
-                    "",
-                    "[CHAPTER]",
-                    "TIMEBASE=1/1000",
-                    f"START={start_ms}",
-                    f"END={end_ms}",
-                    f"title={_escape_ffmetadata(ch.title)}",
+                    "-metadata",
+                    f"CHAPTER{idx:03d}={_format_vorbis_timestamp(ch.start_s)}",
+                    "-metadata",
+                    f"CHAPTER{idx:03d}NAME={_clean_cli_metadata_value(ch.title)}",
+                ]
+            )
+    elif chapters and fmt in ("mp3", "m4a"):
+        for idx, ch in enumerate(chapters):
+            args.extend(
+                [
+                    f"-metadata:c:{idx}",
+                    f"title={_clean_cli_metadata_value(ch.title)}",
                 ]
             )
 
-    return "\n".join(lines) + "\n"
+    return args
 
 
 def _export_via_soundfile(
@@ -510,22 +536,27 @@ def _export_via_ffmpeg(
     chapters: Sequence[ChapterMarker],
 ) -> Path:
     tmp_out = out_path.parent / f".tmp_{os.getpid()}_{uuid.uuid4().hex}_{out_path.name}"
-    meta_path = out_path.parent / f".tmp_{os.getpid()}_{uuid.uuid4().hex}_ffmetadata.txt"
-    meta_content = _build_ffmetadata(fmt=fmt, metadata=metadata, chapters=chapters)
+    use_chapter_meta_file = bool(chapters) and fmt in ("mp3", "m4a")
+    meta_path: Path | None = (
+        out_path.parent / f".tmp_{os.getpid()}_{uuid.uuid4().hex}_ffmetadata.txt"
+        if use_chapter_meta_file
+        else None
+    )
     codec_args = _codec_args_for_format(fmt)
+    metadata_args = _build_ffmpeg_metadata_args(fmt=fmt, metadata=metadata, chapters=chapters)
 
     proc: subprocess.Popen[bytes] | None = None
     stderr_chunks: list[bytes] = []
     err_thread: threading.Thread | None = None
 
     try:
-        meta_path.write_text(meta_content, encoding="utf-8")
-        chapter_map_args = [] if fmt == "opus" else ["-map_chapters", "1"]
-        stream_lang_args: list[str] = []
-        if fmt == "m4a" and metadata is not None and metadata.language:
-            iso3 = _iso639_2_language(metadata.language)
-            if iso3 is not None:
-                stream_lang_args = ["-metadata:s:a:0", f"language={iso3}"]
+        chapter_input_args: list[str]
+        if meta_path is not None:
+            meta_path.write_text(_build_ffmetadata(chapters), encoding="utf-8")
+            chapter_input_args = ["-i", str(meta_path), "-map", "0:a", "-map_chapters", "1"]
+        else:
+            chapter_input_args = ["-map", "0:a"]
+
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -539,14 +570,8 @@ def _export_via_ffmpeg(
             str(buffer.num_channels),
             "-i",
             "pipe:0",
-            "-i",
-            str(meta_path),
-            "-map",
-            "0:a",
-            "-map_metadata",
-            "1",
-            *chapter_map_args,
-            *stream_lang_args,
+            *chapter_input_args,
+            *metadata_args,
             *codec_args,
             str(tmp_out),
         ]
@@ -610,7 +635,8 @@ def _export_via_ffmpeg(
         if proc is not None and proc.stdin is not None:
             with contextlib.suppress(OSError):
                 proc.stdin.close()
-        _safe_unlink(meta_path)
+        if meta_path is not None:
+            _safe_unlink(meta_path)
 
 
 def export_audio(
