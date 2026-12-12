@@ -542,3 +542,132 @@ class TestInlineTagsAndValidationReport:
                 "---\nvoices:\n  Alex:\n    mode: profile\n    profile_path: missing.pt\n---\nAlex: Hi.\n",
                 base_dir=tmp_path,
             )
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "Alex: One two three four five six seven [laughter].",
+            "Alex: One two three four five six seven [laughter]!",
+            "Alex: One two three four five six seven [laughter]?",
+            "Alex: [laughter], one two three four five six seven",
+            "Alex: One two three four five six ([laughter])",
+            "Alex: Oh, really [laughter]! No way [sigh]? Seriously [laughter].",
+            "Alex: Yes [laughter], no [sigh], maybe [laughter], ok [sigh].",
+            "Alex: [laughter]. [sigh]! [laughter]? [sigh]. [laughter]! [sigh]? [laughter]. [sigh]!",
+            "Alex: I don't know well-known facts right now [laughter].",
+            "Alex: One two three four five six[laughter]seven.",
+        ],
+    )
+    def test_nonverbal_short_turn_not_masked_by_punctuation_tokens(self, line: str) -> None:
+        parsed = ScriptParser().parse_text(line + "\n")
+        report = validate_script(parsed)
+        codes = [(i.severity, i.code) for i in report.issues]
+        assert ("warning", "NONVERBAL_SHORT_TURN") in codes
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "Alex: One two three four five six seven eight [laughter].",
+            "Alex: I don't know these well-known facts right now [laughter].",
+            "Alex: One two three four five six seven[laughter]eight.",
+        ],
+    )
+    def test_nonverbal_eight_real_words_not_flagged_short(self, line: str) -> None:
+        parsed = ScriptParser().parse_text(line + "\n")
+        report = validate_script(parsed)
+        assert [i for i in report.issues if i.code == "NONVERBAL_SHORT_TURN"] == []
+
+    def test_long_unpunctuated_turn_ignores_standalone_punctuation_and_recognizes_cjk_enum_comma(
+        self,
+    ) -> None:
+        line_35_dash = "Alex: " + " ".join(["word"] * 17) + " - " + " ".join(["word"] * 18)
+        report_35 = validate_script(ScriptParser().parse_text(line_35_dash + "\n"))
+        assert [i for i in report_35.issues if i.code == "LONG_UNPUNCTUATED_TURN"] == []
+
+        line_36_dash = "Alex: " + " ".join(["word"] * 18) + " - " + " ".join(["word"] * 18)
+        report_36 = validate_script(ScriptParser().parse_text(line_36_dash + "\n"))
+        assert [i.code for i in report_36.warnings] == ["LONG_UNPUNCTUATED_TURN"]
+
+        # CJK enumeration comma '、' (\u3001) counts as clause punctuation.
+        cjk_with_enum = (
+            "小明: "
+            + "今天我们讨论语音合成系统架构设计原理、模型推理优化策略以及多说话人音色锁定方案" * 2
+        )
+        report_cjk_ok = validate_script(ScriptParser().parse_text(cjk_with_enum + "\n"))
+        assert [i for i in report_cjk_ok.issues if i.code == "LONG_UNPUNCTUATED_TURN"] == []
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "Alex: Hello [] world",
+            "Alex: Hello [ ] world",
+            "Alex: Hello [[laughter]] world",
+            "Alex: [[B EY1 S]] test",
+            "Alex: Hello [laughter",
+            "Alex: Hello laughter]",
+        ],
+    )
+    def test_empty_nested_and_unclosed_brackets_emit_unknown_bracket_tag(self, line: str) -> None:
+        parsed = ScriptParser().parse_text(line + "\n")
+        report = validate_script(parsed)
+        unknown = [i for i in report.warnings if i.code == "UNKNOWN_BRACKET_TAG"]
+        assert len(unknown) >= 1
+        assert all(i.line == 1 and i.speaker == "Alex" for i in unknown)
+
+    def test_nested_leading_cmu_does_not_emit_leading_cmu_while_valid_leading_cmu_still_does(
+        self,
+    ) -> None:
+        nested = ScriptParser().parse_text("Alex: [[B EY1 S]] test\n")
+        nested_report = validate_script(nested)
+        assert any(i.code == "UNKNOWN_BRACKET_TAG" for i in nested_report.warnings)
+        assert not any(i.code == "LEADING_CMU_BRACKET" for i in nested_report.issues)
+
+        valid = ScriptParser().parse_text(
+            "Alex: [B EY1 S] one two three four five six seven eight.\n"
+        )
+        valid_report = validate_script(valid)
+        assert [(i.severity, i.code) for i in valid_report.issues] == [
+            ("info", "LEADING_CMU_BRACKET")
+        ]
+
+    def test_parse_file_wraps_non_utf8_and_nul_byte_paths_into_script_parse_error(
+        self, tmp_path: Path
+    ) -> None:
+        binary_script = tmp_path / "binary.txt"
+        binary_script.write_bytes(b"\xff\xfe\x80\x81invalid_utf8")
+        with pytest.raises(ScriptParseError) as decode_exc:
+            parse_script(binary_script)
+        assert decode_exc.value.path == binary_script.resolve()
+
+        nul_path = tmp_path / "bad\x00script.txt"
+        with pytest.raises(ScriptParseError) as nul_exc:
+            parse_script(nul_path)
+        assert nul_exc.value.path == nul_path
+
+        # Asset path containing NUL byte in header or @sfx raises ScriptParseError.
+        with pytest.raises(ScriptParseError) as hdr_nul_exc:
+            ScriptParser().parse_text("Intro Music: bad\x00.wav\nAlex: Hi.\n", base_dir=tmp_path)
+        assert hdr_nul_exc.value.line == 1
+
+        with pytest.raises(ScriptParseError) as sfx_nul_exc:
+            ScriptParser().parse_text("Alex: Hi.\n@sfx bad\x00.wav\n", base_dir=tmp_path)
+        assert sfx_nul_exc.value.line == 2
+
+        # Direct _validate_script_assets on a NUL-byte path raises ScriptParseError (never ValueError).
+        from podgen.models import EpisodeMetadata, ParsedScript
+        from podgen.parser import _validate_script_assets
+
+        bad_script = ParsedScript(
+            metadata=EpisodeMetadata(intro_music=Path("/tmp/bad\x00.wav")),
+            voices={},
+            items=(ScriptTurn(speaker="Alex", text="Hi.", line_no=1),),
+            source_path=tmp_path / "script.txt",
+        )
+        with pytest.raises(ScriptParseError) as asset_nul_exc:
+            _validate_script_assets(bad_script)
+        assert asset_nul_exc.value.path == tmp_path / "script.txt"
+
+        # Unused contradictory regex CMU_BRACKET_RE is not exported.
+        import podgen.parser as parser_mod
+
+        assert not hasattr(parser_mod, "CMU_BRACKET_RE")

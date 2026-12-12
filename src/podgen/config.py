@@ -113,7 +113,8 @@ def _validate_int_range(value: object, *, name: str, low: int, high: int | None 
 def select_auto_preset(speaker_index: int, language: str | None = None) -> str:
     """Deterministically select a built-in auto-cycle preset name for a speaker index."""
     idx = _validate_int_range(speaker_index, name="speaker_index", low=0)
-    is_en = language is None or language.strip().lower() in {"", "en", "english"}
+    norm = "" if language is None else language.strip().lower()
+    is_en = norm in {"", "en", "english"} or (norm.startswith(("en-", "en_")) and len(norm) > 3)
     cycle = DEFAULT_AUTO_CYCLE if is_en else NEUTRAL_AUTO_CYCLE
     return cycle[idx % len(cycle)]
 
@@ -123,13 +124,18 @@ def resolve_relative_path(path: Path | str, base_dir: Path | None = None) -> Pat
     raw = str(path).strip()
     if not raw:
         raise ConfigurationError("Path cannot be empty.")
+    if "\x00" in raw:
+        raise ConfigurationError(f"Path contains embedded NUL byte: {raw!r}.")
     if _WINDOWS_ABS_RE.match(raw) or raw.startswith("\\\\"):
         return Path(raw)
     parsed = Path(raw).expanduser()
     if parsed.is_absolute():
         return parsed
     root = base_dir if base_dir is not None else Path.cwd()
-    return (root / parsed).resolve()
+    try:
+        return (root / parsed).resolve()
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError(f"Invalid path {raw!r}: {exc}") from exc
 
 
 def _read_nonempty_env(environ: Mapping[str, str], key: str) -> str | None:
@@ -325,13 +331,15 @@ def load_settings(
     """Explicitly load PodgenSettings from environment and optional .env file.
 
     Never invoked at module import time and never mutates ``os.environ``.
-    Real process environment variables always take precedence over ``.env``.
+    Explicit ``environ`` (or ``os.environ`` when omitted) always takes precedence
+    over ``.env`` values.
     """
-    if environ is not None:
-        return PodgenSettings.from_env(environ)
-
+    base_env: Mapping[str, str] = os.environ if environ is None else environ
     if not load_dotenv_file:
-        return PodgenSettings.from_env(os.environ)
+        return PodgenSettings.from_env(base_env)
+
+    if dotenv_path is None and environ is not None:
+        return PodgenSettings.from_env(base_env)
 
     # Lazy import keeps `import podgen` free of dotenv side effects and imports.
     from dotenv import dotenv_values, find_dotenv
@@ -343,7 +351,7 @@ def load_settings(
         raw_values = dotenv_values(target_path)
         file_values = {key: val for key, val in raw_values.items() if val is not None}
 
-    merged_env: dict[str, str] = {**file_values, **os.environ}
+    merged_env: dict[str, str] = {**file_values, **base_env}
     return PodgenSettings.from_env(merged_env)
 
 
@@ -402,12 +410,25 @@ def parse_voice_spec(
     if spec_lower.startswith("clone:"):
         rest = spec[len("clone:") :].strip()
         ref_text: str | None
-        if "|ref_text=" in rest:
-            path_part, ref_text_part = rest.split("|ref_text=", 1)
-            ref_text = ref_text_part.strip()
+        if "|" in rest:
+            path_part, opt_part = rest.split("|", 1)
+            if "=" not in opt_part:
+                raise ConfigurationError(
+                    f"Invalid clone option {opt_part.strip()!r} for speaker '{speaker}'; "
+                    "expected 'clone:<path>[|ref_text=<text>]'."
+                )
+            opt_key, opt_val = opt_part.split("=", 1)
+            opt_key_norm = opt_key.strip().lower()
+            if opt_key_norm != "ref_text":
+                raise ConfigurationError(
+                    f"Unsupported clone option {opt_key.strip()!r} for speaker '{speaker}'; "
+                    "expected 'clone:<path>[|ref_text=<text>]'."
+                )
+            ref_text = opt_val.strip()
             if not ref_text:
                 raise ConfigurationError(
-                    f"Empty 'ref_text=' in clone voice spec for speaker '{speaker}'."
+                    f"Empty 'ref_text=' in clone voice spec for speaker '{speaker}'; "
+                    "expected 'clone:<path>[|ref_text=<text>]'."
                 )
         else:
             path_part = rest
@@ -787,7 +808,12 @@ def _resolve_music_override(
     cli_base_dir: Path | None,
 ) -> Path | None:
     if key in cli_overrides and cli_overrides[key] is not None:
-        raw_val = str(cli_overrides[key]).strip()
+        val = cli_overrides[key]
+        if not isinstance(val, (str, Path)):
+            raise ConfigurationError(
+                f"Invalid CLI override '{key}': {val!r}; expected str, Path, or 'none'."
+            )
+        raw_val = str(val).strip()
         if raw_val.lower() == "none":
             return None
         if not raw_val:

@@ -157,10 +157,11 @@ _ARPABET_CONSONANTS: frozenset[str] = frozenset(
     }
 )
 
-BRACKET_SPAN_RE = re.compile(r"\[[^\[\]]+\]")
-CMU_BRACKET_RE = re.compile(r"^\[(?:[A-Z]{1,3}[0-2]?(?:\s+[A-Z]{1,3}[0-2]?)+|[A-Z]{2,3}[0-2])\]$")
+BRACKET_SPAN_RE = re.compile(r"\[[^\[\]]*\]")
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]")
-SENTENCE_OR_CLAUSE_PUNCT_RE = re.compile(r"[.!?,;:\u2014\u3002\uff01\uff1f\uff0c\uff1b\uff1a]")
+SENTENCE_OR_CLAUSE_PUNCT_RE = re.compile(
+    r"[.!?,;:\u2014\u3001\u3002\uff01\uff1f\uff0c\uff1b\uff1a]"
+)
 
 
 def _is_strict_int(value: object) -> TypeGuard[int]:
@@ -403,6 +404,14 @@ def _parse_voices_mapping(
     return voices
 
 
+def _is_existing_file(path: Path) -> bool:
+    """Return True if path refers to an existing regular file, safely handling invalid paths."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def _validate_script_assets(script: ParsedScript) -> None:
     """Fail-fast existence check for all music, @sfx, ref_audio, and profile_path assets."""
     src = script.source_path
@@ -412,14 +421,14 @@ def _validate_script_assets(script: ParsedScript) -> None:
         ("background_music", script.metadata.background_music),
     )
     for field_name, asset_path in music_fields:
-        if asset_path is not None and not asset_path.is_file():
+        if asset_path is not None and not _is_existing_file(asset_path):
             raise ScriptParseError(
                 f"Missing {field_name} audio file: {asset_path}",
                 path=src,
             )
 
     for item in script.items:
-        if isinstance(item, SfxItem) and not item.path.is_file():
+        if isinstance(item, SfxItem) and not _is_existing_file(item.path):
             raise ScriptParseError(
                 f"Missing @sfx audio file: {item.path}",
                 line=item.line_no if item.line_no > 0 else None,
@@ -427,12 +436,12 @@ def _validate_script_assets(script: ParsedScript) -> None:
             )
 
     for speaker, profile in script.voices.items():
-        if profile.ref_audio is not None and not profile.ref_audio.is_file():
+        if profile.ref_audio is not None and not _is_existing_file(profile.ref_audio):
             raise ScriptParseError(
                 f"Missing reference audio file for speaker '{speaker}': {profile.ref_audio}",
                 path=src,
             )
-        if profile.profile_path is not None and not profile.profile_path.is_file():
+        if profile.profile_path is not None and not _is_existing_file(profile.profile_path):
             raise ScriptParseError(
                 f"Missing voice profile file for speaker '{speaker}': {profile.profile_path}",
                 path=src,
@@ -452,13 +461,33 @@ class ScriptParser:
     ) -> ParsedScript:
         """Parse a podcast script file (.txt, .md, .yaml, .yml, .json)."""
         file_path = Path(path)
-        resolved = file_path.resolve()
-        if not file_path.is_file():
+        try:
+            resolved = file_path.resolve()
+            is_file = file_path.is_file()
+        except (OSError, ValueError) as exc:
+            raise ScriptParseError(
+                f"Invalid script path {file_path!r}: {exc}",
+                path=file_path,
+            ) from exc
+        if not is_file:
             raise ScriptParseError(f"Script file not found: {resolved}", path=resolved)
 
         suffix = file_path.suffix.lower()
+        if suffix not in {".txt", ".md", ".yaml", ".yml", ".json"}:
+            raise ScriptParseError(
+                f"Unsupported script format {file_path.suffix!r}; "
+                "supported formats are .txt, .md, .yaml, .yml, and .json.",
+                path=resolved,
+            )
+
         base_dir = resolved.parent
-        raw_text = file_path.read_text(encoding="utf-8-sig")
+        try:
+            raw_text = file_path.read_text(encoding="utf-8-sig")
+        except (UnicodeDecodeError, OSError) as exc:
+            raise ScriptParseError(
+                f"Failed to read script file as UTF-8: {exc}",
+                path=resolved,
+            ) from exc
 
         if suffix in {".txt", ".md"}:
             return self.parse_text(
@@ -490,28 +519,21 @@ class ScriptParser:
                 instruct_validator=instruct_validator,
             )
 
-        if suffix == ".json":
-            try:
-                loaded = json.loads(raw_text)
-            except json.JSONDecodeError as exc:
-                raise ScriptParseError(
-                    f"Invalid JSON script: {exc.msg}",
-                    line=exc.lineno,
-                    path=resolved,
-                ) from exc
-            return self.parse_structured(
-                loaded,
-                base_dir=base_dir,
-                source_path=resolved,
-                validate_assets=validate_assets,
-                known_presets=known_presets,
-                instruct_validator=instruct_validator,
-            )
-
-        raise ScriptParseError(
-            f"Unsupported script format {file_path.suffix!r}; "
-            "supported formats are .txt, .md, .yaml, .yml, and .json.",
-            path=resolved,
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ScriptParseError(
+                f"Invalid JSON script: {exc.msg}",
+                line=exc.lineno,
+                path=resolved,
+            ) from exc
+        return self.parse_structured(
+            loaded,
+            base_dir=base_dir,
+            source_path=resolved,
+            validate_assets=validate_assets,
+            known_presets=known_presets,
+            instruct_validator=instruct_validator,
         )
 
     def parse_text(
@@ -943,7 +965,10 @@ class ScriptParser:
                         line=err_line,
                         path=source_path,
                     )
-                sfx_path = resolve_relative_path(raw_sfx_path, base_dir)
+                try:
+                    sfx_path = resolve_relative_path(raw_sfx_path, base_dir)
+                except ConfigurationError as exc:
+                    raise ScriptParseError(str(exc), line=err_line, path=source_path) from exc
                 raw_gain = entry.get("gain_db", -6.0)
                 if not _is_real_number(raw_gain):
                     raise ScriptParseError(
@@ -1032,7 +1057,10 @@ class ScriptParser:
             return
 
         if field in {"intro_music", "outro_music", "background_music"}:
-            resolved_path = resolve_relative_path(raw_val, base_dir)
+            try:
+                resolved_path = resolve_relative_path(raw_val, base_dir)
+            except ConfigurationError as exc:
+                raise ScriptParseError(str(exc), line=line_no, path=source_path) from exc
             if field not in frontmatter_keys_set:
                 meta_values[field] = resolved_path
             return
@@ -1161,7 +1189,10 @@ class ScriptParser:
                         line=line_no,
                         path=source_path,
                     )
-            sfx_path = resolve_relative_path(raw_path, base_dir)
+            try:
+                sfx_path = resolve_relative_path(raw_path, base_dir)
+            except ConfigurationError as exc:
+                raise ScriptParseError(str(exc), line=line_no, path=source_path) from exc
             return (
                 SfxItem(path=sfx_path, gain_db=gain_db, mode=mode, line_no=line_no),
                 active_speed,
@@ -1269,7 +1300,7 @@ def validate_script(
             ("outro_music", script.metadata.outro_music),
             ("background_music", script.metadata.background_music),
         ):
-            if asset_path is not None and not asset_path.is_file():
+            if asset_path is not None and not _is_existing_file(asset_path):
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -1279,7 +1310,7 @@ def validate_script(
                 )
 
         for item in script.items:
-            if isinstance(item, SfxItem) and not item.path.is_file():
+            if isinstance(item, SfxItem) and not _is_existing_file(item.path):
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -1290,7 +1321,7 @@ def validate_script(
                 )
 
         for speaker, profile in merged_voices.items():
-            if profile.ref_audio is not None and not profile.ref_audio.is_file():
+            if profile.ref_audio is not None and not _is_existing_file(profile.ref_audio):
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -1302,7 +1333,7 @@ def validate_script(
                         speaker=speaker,
                     )
                 )
-            if profile.profile_path is not None and not profile.profile_path.is_file():
+            if profile.profile_path is not None and not _is_existing_file(profile.profile_path):
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -1367,10 +1398,24 @@ def validate_script(
                 )
 
         plain_text = BRACKET_SPAN_RE.sub(" ", turn.text).strip()
+        if "[" in plain_text or "]" in plain_text:
+            issues.append(
+                ValidationIssue(
+                    severity="warning",
+                    code="UNKNOWN_BRACKET_TAG",
+                    message=(
+                        "Unmatched or nested bracket syntax in turn; brackets must be "
+                        "non-nested OmniVoice non-verbal tags (e.g. [laughter], [sigh]) "
+                        "or valid CMU ARPAbet phonemes (e.g. [B EY1 S])."
+                    ),
+                    line=turn_line,
+                    speaker=turn.speaker,
+                )
+            )
         cjk_count = len(CJK_RE.findall(plain_text))
         non_ws_count = sum(1 for ch in plain_text if not ch.isspace())
         is_cjk = non_ws_count > 0 and (cjk_count / non_ws_count) >= 0.30
-        word_count = len(plain_text.split())
+        word_count = sum(1 for tok in plain_text.split() if any(ch.isalnum() for ch in tok))
 
         if has_nonverbal:
             is_short = (cjk_count < 16) if is_cjk else (word_count < 8)
@@ -1524,7 +1569,6 @@ def export_script_json(script: ParsedScript, output_path: Path | None = None) ->
 __all__ = [
     "BRACKET_SPAN_RE",
     "CJK_RE",
-    "CMU_BRACKET_RE",
     "COMMENT_RE",
     "HEADER_KEY_MAP",
     "HEADER_LINE_RE",

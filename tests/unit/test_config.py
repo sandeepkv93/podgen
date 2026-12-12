@@ -50,6 +50,16 @@ class TestPresetConstantsAndAutoCycle:
         assert select_auto_preset(1, "zh") == "neutral_female_1"
         assert select_auto_preset(6, "fr") == "neutral_male_1"  # wraps cleanly
 
+        # Standard BCP-47 and POSIX English locale tags must map to DEFAULT_AUTO_CYCLE.
+        for en_tag in ("en-US", "en_GB", "en-GB", "en-AU", "EN_us", "en-Latn-US"):
+            assert select_auto_preset(0, en_tag) == "host_male"
+            assert select_auto_preset(1, en_tag) == "cohost_female"
+            assert select_auto_preset(7, en_tag) == "indian_host"
+
+        # Malformed trailing separator or non-English prefixes stay on NEUTRAL_AUTO_CYCLE.
+        for non_en_tag in ("en-", "en_", "enter", "es-MX", "zh-CN"):
+            assert select_auto_preset(0, non_en_tag) == "neutral_male_1"
+
         with pytest.raises(ConfigurationError):
             select_auto_preset(-1, "en")
         with pytest.raises(ConfigurationError):
@@ -181,6 +191,45 @@ class TestPodgenSettingsAndEnvLoading:
         settings = load_settings(load_dotenv_file=False)
         assert settings.provider == "omnivoice"
 
+    def test_load_settings_merges_explicit_dotenv_path_with_explicit_environ(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_podgen_env: None
+    ) -> None:
+        dotenv_file = tmp_path / "custom.env"
+        dotenv_file.write_text(
+            "PODGEN_PROVIDER=fake\nPODGEN_SPEED=1.75\nPODGEN_LANGUAGE=es\n",
+            encoding="utf-8",
+        )
+        before = dict(os.environ)
+
+        # Explicit dotenv_path + empty environ loads dotenv_path values.
+        s1 = load_settings(dotenv_path=dotenv_file, environ={})
+        assert s1.provider == "fake"
+        assert s1.speed == 1.75
+        assert s1.language == "es"
+
+        # Explicit environ overrides overlapping dotenv_path values.
+        s2 = load_settings(dotenv_path=dotenv_file, environ={"PODGEN_SPEED": "2.25"})
+        assert s2.provider == "fake"
+        assert s2.speed == 2.25
+        assert s2.language == "es"
+
+        # load_dotenv_file=False skips dotenv_path even when explicitly passed.
+        s3 = load_settings(
+            dotenv_path=dotenv_file,
+            load_dotenv_file=False,
+            environ={"PODGEN_SPEED": "2.25"},
+        )
+        assert s3.provider == "omnivoice"
+        assert s3.speed == 2.25
+        assert s3.language is None
+
+        # Isolated environ without dotenv_path does NOT auto-discover CWD .env.
+        (tmp_path / ".env").write_text("PODGEN_PROVIDER=fake\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        s4 = load_settings(environ={})
+        assert s4.provider == "omnivoice"
+        assert dict(os.environ) == before
+
 
 class TestRelativePathAndVoiceSpecs:
     def test_resolve_relative_path_preserves_windows_drive_and_unc(self, tmp_path: Path) -> None:
@@ -231,6 +280,35 @@ class TestRelativePathAndVoiceSpecs:
         assert p_clone.ref_audio == Path(r"C:\audio\ben.wav")
         assert p_clone.ref_text == "Hello: world | part=2"
 
+        # Windows path with commas/colons, '=' in filename, case-insensitive/spaced ref_text.
+        _, p_clone_win = parse_voice_spec(
+            r"Host=clone:C:\Users\me\ref.wav|ref_text=Hello, world: how are you?",
+            base_dir=tmp_path,
+        )
+        assert p_clone_win.ref_audio == Path(r"C:\Users\me\ref.wav")
+        assert p_clone_win.ref_text == "Hello, world: how are you?"
+
+        _, p_clone_eq = parse_voice_spec(
+            "Host=clone:/tmp/a=b.wav|ref_text=a|b=c",
+            base_dir=tmp_path,
+        )
+        assert p_clone_eq.ref_audio == Path("/tmp/a=b.wav")
+        assert p_clone_eq.ref_text == "a|b=c"
+
+        _, p_clone_upper = parse_voice_spec(
+            "Host=clone:ref.wav|REF_TEXT=Hello",
+            base_dir=tmp_path,
+        )
+        assert p_clone_upper.ref_audio == (tmp_path / "ref.wav").resolve()
+        assert p_clone_upper.ref_text == "Hello"
+
+        _, p_clone_spaced = parse_voice_spec(
+            "Host=clone:ref.wav| ref_text=Hello",
+            base_dir=tmp_path,
+        )
+        assert p_clone_spaced.ref_audio == (tmp_path / "ref.wav").resolve()
+        assert p_clone_spaced.ref_text == "Hello"
+
         # Relative clone path resolved against base_dir.
         spk, p_clone_rel = parse_voice_spec("Ben=clone:clips/ben.wav", base_dir=tmp_path)
         assert p_clone_rel.ref_audio == (tmp_path / "clips" / "ben.wav").resolve()
@@ -252,6 +330,12 @@ class TestRelativePathAndVoiceSpecs:
             ("Alex=design:", ConfigurationError),
             ("Alex=clone:", ConfigurationError),
             ("Alex=clone:ben.wav|ref_text=", ConfigurationError),
+            ("Alex=clone:ben.wav|REF_TEXT=   ", ConfigurationError),
+            ("Alex=clone:ref.wav|badkey=val", ConfigurationError),
+            ("Alex=clone:ref.wav|ref_txt=Hello", ConfigurationError),
+            ("Alex=clone:ref.wav|noequals", ConfigurationError),
+            ("Alex=clone:ref.wav|", ConfigurationError),
+            ("Alex=clone:ref.wav|=Hello", ConfigurationError),
             ("Alex=clone:|ref_text=Hello", ConfigurationError),
             ("Alex=profile:", ConfigurationError),
             ("Alex=unknown_bare_word", ConfigurationError),
@@ -261,6 +345,12 @@ class TestRelativePathAndVoiceSpecs:
     def test_parse_voice_spec_errors(self, spec: str, exc_cls: type[Exception]) -> None:
         with pytest.raises(exc_cls):
             parse_voice_spec(spec)
+
+    def test_parse_voice_spec_bad_clone_option_messages(self) -> None:
+        with pytest.raises(ConfigurationError, match=r"badkey.*clone:<path>\[\|ref_text=<text>\]"):
+            parse_voice_spec("Host=clone:ref.wav|badkey=val")
+        with pytest.raises(ConfigurationError, match=r"clone:<path>\[\|ref_text=<text>\]"):
+            parse_voice_spec("Host=clone:ref.wav|noequals")
 
     def test_load_voices_file_yaml_and_json_and_relative_paths(self, tmp_path: Path) -> None:
         cast_dir = tmp_path / "cast"
@@ -484,6 +574,20 @@ class TestSixLevelPrecedenceResolution:
         assert res_es.voices["Mateo"].preset == "neutral_female_1"
         assert res_es.voices["Mateo"].denoise is False
 
+        # English locale tags in CLI or metadata select EN DEFAULT_AUTO_CYCLE.
+        res_en_us = resolve_config(
+            {"language": "en-US"},
+            ParsedScript(EpisodeMetadata(), {}, (ScriptTurn("Alex", "Hi", 1),)),
+            PodgenSettings(),
+        )
+        assert res_en_us.voices["Alex"].preset == "host_male"
+        res_en_gb = resolve_config(
+            {},
+            ParsedScript(EpisodeMetadata(language="en_GB"), {}, (ScriptTurn("Alex", "Hi", 1),)),
+            PodgenSettings(),
+        )
+        assert res_en_gb.voices["Alex"].preset == "host_male"
+
     def test_resolve_config_rejects_invalid_cli_overrides_and_supports_case_insensitive_none(
         self, tmp_path: Path
     ) -> None:
@@ -506,9 +610,15 @@ class TestSixLevelPrecedenceResolution:
             {"guidance_scale": 25.0},
             {"no_cache": "true"},
             {"denoise": "false"},
+            {"intro_music": 123},
+            {"outro_music": True},
+            {"background_music": ["bg.wav"]},
         ):
             with pytest.raises(ConfigurationError):
                 resolve_config(bad_override, script, PodgenSettings())
+
+        with pytest.raises(ConfigurationError, match="NUL"):
+            resolve_relative_path("bad\x00path.wav", base_dir=tmp_path)
 
     def test_direct_podgen_settings_validation_and_voices_speaker_name_edge_case(
         self, tmp_path: Path
