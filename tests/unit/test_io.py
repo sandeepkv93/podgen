@@ -1,0 +1,252 @@
+"""Unit tests for src/podgen/audio/io.py (both native soundfile and live ffmpeg/ffprobe)."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from podgen.audio.buffer import AudioBuffer
+from podgen.audio.io import export_audio, load_audio
+from podgen.exceptions import AudioExportError, AudioProcessingError, MissingDependencyError
+from podgen.models import ChapterMarker, EpisodeMetadata
+
+
+def _sine_buf(
+    *,
+    duration_s: float = 1.5,
+    freq_hz: float = 440.0,
+    sample_rate: int = 24000,
+    channels: int = 1,
+    amplitude: float = 0.25,
+) -> AudioBuffer:
+    n = round(duration_s * sample_rate)
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+    mono = (amplitude * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
+    if channels == 1:
+        return AudioBuffer(samples=mono, sample_rate=sample_rate)
+    return AudioBuffer(samples=np.tile(mono[:, np.newaxis], (1, channels)), sample_rate=sample_rate)
+
+
+def _ffprobe_inspect(path: Path) -> dict[str, object]:
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_chapters",
+            "-show_streams",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return dict(json.loads(res.stdout))
+
+
+class TestLoadAudioNativeAndEdgeCases:
+    def test_load_wav_with_resample_and_mono_downmix(self, tmp_path: Path) -> None:
+        src = _sine_buf(duration_s=0.5, sample_rate=44100, channels=2, amplitude=0.3)
+        wav_path = tmp_path / "stereo_44k.wav"
+        export_audio(src, wav_path)
+
+        loaded = load_audio(wav_path, target_sr=24000, mono=True)
+        assert loaded.sample_rate == 24000
+        assert loaded.num_channels == 1
+        assert abs(loaded.duration_s - 0.5) <= 0.01
+        assert abs(loaded.rms_dbfs - src.rms_dbfs) <= 0.5
+
+    def test_load_zero_frame_and_multichannel_wav(self, tmp_path: Path) -> None:
+        empty_wav = tmp_path / "empty.wav"
+        sf.write(str(empty_wav), np.zeros((0, 1), dtype=np.float32), 24000, subtype="PCM_16")
+        empty_buf = load_audio(empty_wav)
+        assert empty_buf.num_frames == 0
+        assert empty_buf.is_silent is True
+
+        quad_wav = tmp_path / "quad.wav"
+        quad_data = np.full((1200, 4), 0.25, dtype=np.float32)
+        sf.write(str(quad_wav), quad_data, 24000, subtype="PCM_16")
+        down = load_audio(quad_wav)
+        assert down.num_channels == 1
+        assert down.num_frames == 1200
+        assert math.isclose(float(down.samples[100, 0]), 0.25, abs_tol=1e-3)
+
+    def test_missing_file_and_bad_args(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            load_audio(tmp_path / "missing.wav")
+        with pytest.raises(AudioProcessingError):
+            load_audio(tmp_path / "bad.wav", target_sr=True)  # type: ignore[arg-type]
+        with pytest.raises(AudioProcessingError):
+            load_audio("", mono=False)
+
+
+class TestExportAudioNoFFmpeg:
+    def test_native_wav_flac_ogg_with_tags_and_path_rules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", "")
+        assert shutil.which("ffmpeg") is None
+
+        buf = _sine_buf(duration_s=0.6, sample_rate=24000, channels=2, amplitude=0.25)
+        meta = EpisodeMetadata(
+            title="Test Episode",
+            show="PodGen Show",
+            author="Jane Host",
+            description="Test description",
+            date="2026-12-12",
+        )
+
+        # Dot in parent directory + nested missing parent directories.
+        for ext in ("wav", "flac", "ogg"):
+            out_path = tmp_path / "v1.0" / "nested" / f"episode.{ext}"
+            returned = export_audio(buf, out_path, metadata=meta)
+            assert returned == out_path
+            assert out_path.is_file()
+
+            with sf.SoundFile(str(out_path)) as sf_obj:
+                assert sf_obj.samplerate == 24000
+                assert sf_obj.channels == 2
+                assert sf_obj.title == "Test Episode"
+                assert sf_obj.artist == "Jane Host"
+                assert sf_obj.album == "PodGen Show"
+
+            reloaded = load_audio(out_path)
+            assert abs(reloaded.rms_dbfs - buf.rms_dbfs) <= 0.5
+
+    def test_native_opus_resamples_44100_to_48000_without_ffmpeg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", "")
+        buf_44k = _sine_buf(duration_s=0.6, sample_rate=44100, channels=1, amplitude=0.25)
+        opus_path = tmp_path / "native.opus"
+        export_audio(buf_44k, opus_path)
+        assert opus_path.is_file()
+        reloaded = load_audio(opus_path)
+        assert reloaded.sample_rate == 48000
+
+    def test_m4a_without_ffmpeg_raises_actionable_missing_dependency(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", "")
+        buf = _sine_buf(duration_s=0.4)
+        with pytest.raises(MissingDependencyError, match="ffmpeg"):
+            export_audio(buf, tmp_path / "out.m4a")
+
+        fake_m4a = tmp_path / "fake.m4a"
+        fake_m4a.write_bytes(b"not-real-m4a")
+        with pytest.raises(MissingDependencyError, match="ffmpeg"):
+            load_audio(fake_m4a)
+
+    def test_extensionless_and_unsupported_format_errors(self, tmp_path: Path) -> None:
+        buf = _sine_buf(duration_s=0.2)
+        with pytest.raises(AudioExportError):
+            export_audio(buf, tmp_path / "no_extension")
+        with pytest.raises(AudioExportError):
+            export_audio(buf, tmp_path / "episode.aac")
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not on PATH")
+class TestLiveFFmpegExportAndProbe:
+    @pytest.mark.parametrize("ext", ["mp3", "m4a", "opus", "flac", "ogg"])
+    def test_export_all_5_formats_with_chapters_and_escaped_metadata(
+        self, tmp_path: Path, ext: str
+    ) -> None:
+        buf = _sine_buf(
+            duration_s=2.0, freq_hz=440.0, sample_rate=44100, channels=2, amplitude=0.25
+        )
+        meta = EpisodeMetadata(
+            title=r"Ep 1 = ; # \ Live",
+            show="Show #1",
+            author="Jane=Host",
+            description="Line 1\nLine 2",
+            language="en",
+            date="2026-12-12",
+        )
+        chapters = (
+            ChapterMarker(index=0, title="Opening = #1", start_s=0.0, end_s=1.0),
+            ChapterMarker(index=1, title="Main; Topic", start_s=1.0, end_s=2.0),
+        )
+        out_path = tmp_path / f"episode.{ext}"
+        export_audio(buf, out_path, metadata=meta, chapters=chapters)
+        assert out_path.is_file()
+
+        # Verify no leftover temp files.
+        leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".tmp_")]
+        assert leftovers == []
+
+        probe = _ffprobe_inspect(out_path)
+        probe_chapters = probe.get("chapters")
+        assert isinstance(probe_chapters, list)
+        assert len(probe_chapters) == 2
+
+        for exp, got in zip(chapters, probe_chapters, strict=True):
+            assert got["tags"]["title"] == exp.title
+            assert abs(float(got["start_time"]) - exp.start_s) <= 0.05
+            if ext not in ("opus", "ogg"):
+                assert abs(float(got["end_time"]) - exp.end_s) <= 0.05
+
+        fmt_tags = (probe.get("format") or {}).get("tags")  # type: ignore[union-attr]
+        stream_tags = probe["streams"][0].get("tags")  # type: ignore[index]
+        tags = fmt_tags if (isinstance(fmt_tags, dict) and "title" in fmt_tags) else stream_tags
+        assert isinstance(tags, dict)
+        assert tags.get("title") == r"Ep 1 = ; # \ Live"
+        assert tags.get("artist") == "Jane=Host"
+        assert tags.get("album") == "Show #1"
+
+        # Round-trip decode via load_audio (including M4A via ffmpeg!).
+        decoded = load_audio(out_path, target_sr=44100)
+        assert decoded.num_channels == 2
+        assert abs(decoded.rms_dbfs - buf.rms_dbfs) <= 1.0
+
+    def test_zero_ms_chapter_and_ffprobe_absent_decode_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        buf = _sine_buf(duration_s=1.0, sample_rate=24000, channels=1, amplitude=0.25)
+        chapters = (
+            ChapterMarker(index=1, title="Empty", start_s=0.0, end_s=0.0),
+            ChapterMarker(index=2, title="Body", start_s=0.0, end_s=1.0),
+        )
+        m4a_path = tmp_path / "zero_ch.m4a"
+        export_audio(buf, m4a_path, chapters=chapters)
+        probe = _ffprobe_inspect(m4a_path)
+        assert len(probe["chapters"]) == 2  # type: ignore[arg-type]
+
+        # Test temp WAV decode fallback when ffprobe is unavailable.
+        orig_which = shutil.which
+
+        def _which_no_ffprobe(cmd: str, *args: object, **kwargs: object) -> str | None:
+            if cmd == "ffprobe":
+                return None
+            return orig_which(cmd)
+
+        monkeypatch.setattr(shutil, "which", _which_no_ffprobe)
+        decoded = load_audio(m4a_path)
+        assert decoded.sample_rate == 24000
+        assert abs(decoded.duration_s - 1.0) <= 0.1
+
+    def test_ffmpeg_nonzero_exit_cleans_temp_and_raises_export_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        buf = _sine_buf(duration_s=0.5, sample_rate=24000, channels=1)
+        out_path = tmp_path / "fail.m4a"
+        monkeypatch.setattr(
+            "podgen.audio.io._codec_args_for_format",
+            lambda _fmt: ["-c:a", "nonexistent_codec_xyz"],
+        )
+        with pytest.raises(AudioExportError, match="ffmpeg failed"):
+            export_audio(buf, out_path)
+
+        assert not out_path.exists()
+        leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".tmp_")]
+        assert leftovers == []
