@@ -1196,7 +1196,7 @@ def test_a9_chapter_split_chapterless_script_creates_01_episode(run_podgen, tmp_
     ep_01 = tmp_path / "ep_01_episode.wav"
     assert ep_01.is_file()
     assert math.isfinite(independent_lufs(read_audio_file(ep_01).samples, 24000))
-    assert "chapter" in res.combined.lower() or ep_01.is_file()
+    assert "chapter" in res.combined.lower()
 
 
 def test_a9_no_ffmpeg_wsola_fallback_with_non_native_provider(

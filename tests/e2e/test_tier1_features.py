@@ -495,10 +495,8 @@ def test_a4_voices_command_lists_providers_17_presets_and_6_categories(run_podge
     assert "fake" in serialized
 
     presets = data.get("presets", data)
-    if isinstance(presets, dict):
-        assert len(presets) == 17 or "host_male" in serialized
-    else:
-        assert len(presets) == 17
+    assert isinstance(presets, (dict, list))
+    assert len(presets) == 17
 
     for preset_name in (
         "host_male",
@@ -781,11 +779,10 @@ def test_a5_validate_strict_passes_clean_and_notes_locked_leading_cmu(
         "Alex: [B EY1 S] ball is a fun sport with plenty of strategy and excitement.\n",
     )
     res = run_podgen(["validate", str(script), "--strict"]).assert_ok()
-    assert (
-        "LEADING_CMU_BRACKET" in res.combined
-        or "Anchor-and-Clone" in res.combined
-        or res.returncode == 0
-    )
+    assert "Alex" in res.combined
+    assert "1" in res.combined
+    assert "LEADING_CMU_BRACKET" in res.combined
+    assert "Anchor-and-Clone" in res.combined
 
 
 def test_a5_omnivoice_di_lang_switch_adapts_accent(tmp_path: Path) -> None:

@@ -567,7 +567,8 @@ def measure_band_rms_db(
     arr = np.asarray(samples, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, np.newaxis]
-    if arr.shape[0] < 16:
+    padlen = 3 * (2 * sos.shape[0] + 1)
+    if arr.shape[0] <= padlen:
         return -math.inf
     filtered = signal.sosfiltfilt(sos, arr, axis=0)
     seg = _slice_window(filtered.astype(np.float32), sample_rate, start_s, end_s)
@@ -624,6 +625,9 @@ def find_active_band_bounds_s(
     if arr.ndim == 1:
         arr = arr[:, np.newaxis]
     mono = np.mean(arr, axis=1)
+    padlen = 3 * (2 * sos.shape[0] + 1)
+    if mono.shape[0] <= padlen:
+        return (0.0, 0.0)
     filtered = signal.sosfiltfilt(sos, mono)
     frame_len = max(1, round((frame_ms / 1000.0) * sample_rate))
     num_frames = len(filtered) // frame_len

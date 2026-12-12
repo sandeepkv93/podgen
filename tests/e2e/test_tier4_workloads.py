@@ -249,8 +249,36 @@ def test_t4_workload_cloned_host_series_episode1_and_episode2(run_podgen, tmp_pa
 
     host_pt = saved_dir / "Host.pt"
     assert host_pt.is_file()
+    assert (saved_dir / "Guest.pt").is_file()
+    i1 = read_audio_file(w1)
+    assert i1.duration_s > 1.5
+
+    # Measure Episode 1 Host-only clone output f0 before unlinking host_ref.wav
+    ep1_host = write_script(
+        tmp_path,
+        "ep1_host.txt",
+        "Host: Welcome to Episode One of our cloned host series.\n",
+    )
+    w1_host = tmp_path / "ep1_host.wav"
+    run_podgen(
+        [
+            "generate",
+            str(ep1_host),
+            "--provider",
+            "fake",
+            "--voice",
+            f"Host=clone:{ref_host}|ref_text=Welcome to Episode One",
+            "-o",
+            str(w1_host),
+        ],
+        no_ffmpeg=True,
+    ).assert_ok()
+    i1_host = read_audio_file(w1_host)
+    f0_ep1_host = estimate_dominant_f0_hz(i1_host.samples, i1_host.sample_rate)
+    assert f0_ep1_host > 90.0
 
     # Episode 2 uses Host.pt cleanly without needing ref_audio WAV
+    ref_host.unlink()
     ep2 = write_script(
         tmp_path,
         "ep2.txt",
@@ -275,7 +303,7 @@ def test_t4_workload_cloned_host_series_episode1_and_episode2(run_podgen, tmp_pa
     assert abs(independent_lufs(i2.samples, i2.sample_rate) - (-19.0)) <= 0.8
     assert independent_true_peak_dbtp(i2.samples) <= -1.0
     f0_ep2 = estimate_dominant_f0_hz(i2.samples, i2.sample_rate)
-    assert abs(f0_ep2 - 138.0) / 138.0 <= 0.05
+    assert abs(f0_ep2 - f0_ep1_host) / f0_ep1_host <= 0.05
 
 
 def test_t4_workload_json_pipeline_with_incremental_edit_and_ogg(
