@@ -8,6 +8,8 @@ from podgen.models import ScriptTurn
 from podgen.parser import NONVERBAL_TAGS
 from podgen.tts.text_guard import (
     CALIBRATION_PHRASES,
+    _tokenize_cjk_atomic,
+    _tokenize_protected_whitespace,
     chunk_long_text,
     count_cjk_chars,
     count_words,
@@ -200,3 +202,82 @@ def test_tier3_all_12_languages_selected(lang: str) -> None:
     )
     assert sel.tier == "tier3"
     assert sel.text == CALIBRATION_PHRASES[lang]
+
+
+@pytest.mark.parametrize(
+    "bracket_fragment",
+    [
+        "[unmatched",
+        "[[laughter]",
+        "[a[b]",
+        "[",
+        "[[",
+        "[测试[unmatched",
+        "[a[b[c]",
+    ],
+)
+def test_tokenize_cjk_atomic_and_chunk_long_text_terminate_on_unmatched_brackets(
+    bracket_fragment: str,
+) -> None:
+    tokens = _tokenize_cjk_atomic(bracket_fragment)
+    assert tokens
+    assert all(tok != "" for tok in tokens)
+
+    ws_tokens = _tokenize_protected_whitespace(bracket_fragment)
+    assert ws_tokens
+    assert all(tok != "" for tok in ws_tokens)
+
+    cjk_long = ("今天我们讨论声音工程" * 8) + bracket_fragment + ("技术细节" * 5)
+    assert is_cjk_text(cjk_long) is True
+    assert count_cjk_chars(cjk_long) > 65
+
+    chunks = chunk_long_text(cjk_long, max_cjk_chars=65)
+    assert len(chunks) >= 2
+    assert all(chunk != "" for chunk in chunks)
+    for chunk in chunks:
+        assert count_cjk_chars(chunk) <= 65
+    rejoined = "".join(chunks)
+    if "[laughter]" in bracket_fragment:
+        assert "[laughter]" in rejoined
+    if "[b]" in bracket_fragment:
+        assert "[b]" in rejoined
+
+
+@pytest.mark.parametrize(
+    "bracket_fragment",
+    [
+        "[unmatched",
+        "[[laughter]",
+        "[a[b]",
+    ],
+)
+def test_tier3_rare_language_cjk_unmatched_brackets_terminates(
+    bracket_fragment: str,
+) -> None:
+    turn_text = ("今天我们讨论声音工程" * 8) + bracket_fragment
+    sel = select_anchor_for_speaker(
+        [ScriptTurn(speaker="Ken", text=turn_text, line_no=1, language="yue")],
+        language="yue",
+        speaker="Ken",
+    )
+    assert sel.tier == "tier3"
+    assert sel.is_calibration is True
+    assert sel.language == "yue"
+    assert 1 <= count_cjk_chars(sel.text) <= 65
+    assert "[laughter]" not in sel.text
+
+
+def test_chunk_long_text_ascii_unmatched_and_nested_brackets() -> None:
+    words = [f"word{i}" for i in range(60)]
+    words.insert(10, "[unmatched")
+    words.insert(30, "[[laughter]")
+    words.insert(45, "[a[b]")
+    text = " ".join(words)
+    chunks = chunk_long_text(text, max_words=35)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert count_words(chunk) <= 35
+    joined = " ".join(chunks)
+    assert "[unmatched" in joined
+    assert "[[laughter]" in joined
+    assert "[a[b]" in joined

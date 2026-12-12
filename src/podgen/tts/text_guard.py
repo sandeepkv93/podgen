@@ -321,6 +321,9 @@ def _tokenize_cjk_atomic(text: str) -> list[str]:
                 tokens.append(m_br.group(0))
                 i = m_br.end()
                 continue
+            tokens.append("[")
+            i += 1
+            continue
         m_py = PINYIN_SPAN_RE.match(text, i)
         if m_py is not None:
             tokens.append(m_py.group(0))
