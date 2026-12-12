@@ -270,25 +270,28 @@ def _build_ffmetadata(
             if val:
                 lines.append(f"{key}={_escape_ffmetadata(val)}")
 
-    # FLAC & OGG Vorbis read Vorbis CHAPTERxxx/CHAPTERxxxNAME comments deterministically in FFmpeg 6.x.
-    if chapters and fmt in ("flac", "ogg"):
+    # FLAC, OGG Vorbis, and Opus read Vorbis CHAPTERxxx/CHAPTERxxxNAME comments deterministically
+    # in FFmpeg 6.x. For Opus, emitting only Vorbis comments (omitting [CHAPTER] blocks and
+    # -map_chapters) avoids oggenc's av_rescale_rnd +1.000s rounding bug on >=500ms timestamps.
+    if chapters and fmt in ("flac", "ogg", "opus"):
         for idx, ch in enumerate(chapters, start=1):
             lines.append(f"CHAPTER{idx:03d}={_format_vorbis_timestamp(ch.start_s)}")
             lines.append(f"CHAPTER{idx:03d}NAME={_escape_ffmetadata(ch.title)}")
 
-    for ch in chapters:
-        start_ms = max(0, round(ch.start_s * 1000.0))
-        end_ms = max(start_ms, round(ch.end_s * 1000.0))
-        lines.extend(
-            [
-                "",
-                "[CHAPTER]",
-                "TIMEBASE=1/1000",
-                f"START={start_ms}",
-                f"END={end_ms}",
-                f"title={_escape_ffmetadata(ch.title)}",
-            ]
-        )
+    if fmt != "opus":
+        for ch in chapters:
+            start_ms = max(0, round(ch.start_s * 1000.0))
+            end_ms = max(start_ms, round(ch.end_s * 1000.0))
+            lines.extend(
+                [
+                    "",
+                    "[CHAPTER]",
+                    "TIMEBASE=1/1000",
+                    f"START={start_ms}",
+                    f"END={end_ms}",
+                    f"title={_escape_ffmetadata(ch.title)}",
+                ]
+            )
 
     return "\n".join(lines) + "\n"
 
@@ -375,6 +378,7 @@ def _export_via_ffmpeg(
 
     try:
         meta_path.write_text(meta_content, encoding="utf-8")
+        chapter_map_args = [] if fmt == "opus" else ["-map_chapters", "1"]
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -394,8 +398,7 @@ def _export_via_ffmpeg(
             "0:a",
             "-map_metadata",
             "1",
-            "-map_chapters",
-            "1",
+            *chapter_map_args,
             *codec_args,
             str(tmp_out),
         ]

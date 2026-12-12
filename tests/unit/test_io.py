@@ -250,3 +250,43 @@ class TestLiveFFmpegExportAndProbe:
         assert not out_path.exists()
         leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".tmp_")]
         assert leftovers == []
+
+    @pytest.mark.parametrize("ext", ["opus", "ogg", "flac", "mp3", "m4a"])
+    def test_fractional_chapter_timestamps_no_rounding_shift(
+        self, tmp_path: Path, ext: str
+    ) -> None:
+        """Regression test for ffmpeg 6.x oggenc +1.000s shift on >=0.500s fractional chapters."""
+        buf = _sine_buf(duration_s=5.0, freq_hz=440.0, sample_rate=48000, channels=2)
+        meta = EpisodeMetadata(
+            title="Ep #1: Fractional Chapters",
+            show="PodGen",
+            author="Host",
+            description="Testing fractional chapter timestamps",
+            language="en",
+            date="2026-12-12",
+        )
+        chapters = (
+            ChapterMarker(index=0, title="Ch 1 = Intro", start_s=0.0, end_s=1.5),
+            ChapterMarker(index=1, title="Ch 2; Deep Dive", start_s=1.5, end_s=3.75),
+            ChapterMarker(index=2, title="Ch 3 # Outro", start_s=3.75, end_s=5.0),
+        )
+        out_path = tmp_path / f"fractional.{ext}"
+        export_audio(buf, out_path, metadata=meta, chapters=chapters)
+
+        probe = _ffprobe_inspect(out_path)
+        probe_chapters = probe.get("chapters")
+        assert isinstance(probe_chapters, list)
+        assert len(probe_chapters) == 3
+
+        for exp, got in zip(chapters, probe_chapters, strict=True):
+            assert got["tags"]["title"] == exp.title
+            assert abs(float(got["start_time"]) - exp.start_s) <= 0.05
+            assert abs(float(got["end_time"]) - exp.end_s) <= 0.05
+
+        fmt_tags = (probe.get("format") or {}).get("tags")  # type: ignore[union-attr]
+        stream_tags = probe["streams"][0].get("tags")  # type: ignore[index]
+        tags = fmt_tags if (isinstance(fmt_tags, dict) and "title" in fmt_tags) else stream_tags
+        assert isinstance(tags, dict)
+        assert tags.get("title") == "Ep #1: Fractional Chapters"
+        assert tags.get("artist") == "Host"
+        assert tags.get("album") == "PodGen"
