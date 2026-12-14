@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 
+from podgen.audio.buffer import AudioBuffer
+from podgen.cache import PodgenCache
 from podgen.config import (
     BUILTIN_PRESET_NAMES,
     DEFAULT_AUTO_CYCLE,
@@ -70,6 +72,13 @@ from podgen.parser import (
     script_to_dict,
     validate_script,
 )
+from podgen.pipeline import PipelineConfig, PodcastPipeline
+from podgen.tts import (
+    FakeTTSProvider,
+    OmniVoiceProvider,
+    ProviderRegistry,
+    TTSProvider,
+)
 
 __version__ = "2.0.0"
 
@@ -80,6 +89,7 @@ __all__ = [
     "DEFAULT_AUTO_CYCLE",
     "NEUTRAL_AUTO_CYCLE",
     "SPECIALTY_PRESET_NAMES",
+    "AudioBuffer",
     "AudioExportError",
     "AudioProcessingError",
     "CacheError",
@@ -88,15 +98,21 @@ __all__ = [
     "ChapterMarker",
     "ConfigurationError",
     "EpisodeMetadata",
+    "FakeTTSProvider",
     "MissingDependencyError",
+    "OmniVoiceProvider",
     "OnErrorPolicy",
     "ParsedScript",
     "PauseItem",
+    "PipelineConfig",
     "PipelineResult",
+    "PodcastPipeline",
+    "PodgenCache",
     "PodgenError",
     "PodgenSettings",
     "ProgressCallback",
     "ProgressEvent",
+    "ProviderRegistry",
     "ResolvedConfig",
     "SampleRateOption",
     "ScriptItem",
@@ -107,6 +123,7 @@ __all__ = [
     "SfxMode",
     "SynthesisRequest",
     "SynthesizedAudio",
+    "TTSProvider",
     "TTSSynthesisError",
     "TurnError",
     "ValidationIssue",

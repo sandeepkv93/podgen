@@ -1,341 +1,299 @@
-# 🎙️ PodGen - AI Podcast Generator
+# PodGen v2.0 — OmniVoice AI Podcast Generator
 
-A command-line tool that converts two-speaker podcast scripts into professionally sounding podcast audio files using high-quality Text-to-Speech (TTS) technology.
+**PodGen** converts multi-speaker podcast scripts into broadcast-mastered audio episodes (`WAV`, `FLAC`, `OGG`, `MP3`, `M4A`, `OPUS`) powered by **[`k2-fsa/OmniVoice`](https://github.com/k2-fsa/OmniVoice)** and a pure-NumPy/SciPy float32 audio mastering engine.
 
-## Features
+> **Breaking Change in v2.0.0:** PodGen v2.0 replaces the legacy `pydub`/ElevenLabs/Coqui/Bark/macOS-`say` architecture with a modern `src/podgen/` package (`requires-python >= 3.10`, tested on Python 3.10–3.13), subcommand CLI (`generate`, `validate`, `voices`, `voice-create`), two-level content-addressed caching, and ITU-R BS.1770-4 / EBU R128 loudness mastering.
 
-- **High-Quality TTS**: Supports ElevenLabs, Coqui TTS, Bark, and System TTS for natural-sounding voices
-- **Multi-Speaker Support**: Automatic voice mapping for different speakers
-- **Professional Audio**: Intro/outro music, background music, and audio normalization
-- **Realistic Pacing**: Natural pauses between sentences and speaker transitions
-- **Flexible Output**: MP3/WAV export with optional segment splitting
-- **Easy CLI**: Simple command-line interface with sensible defaults
+---
+
+## Key Features
+
+- **OmniVoice-First Multi-Speaker Synthesis:** Supports Voice Design (closed-vocabulary attributes & 17 built-in presets), Zero-Shot Voice Cloning (`clone:<audio>`), and reusable locked `.pt` Voice Profiles (`profile:<path>`), plus a deterministic zero-ML `fake` provider for fast dry runs and CI.
+- **Anchor-and-Clone Speaker Locking:** Automatically locks each speaker's timbre on a clean, language-native anchor turn (`VoiceClonePrompt`) so multi-turn episodes stay consistent even across mid-script `@lang` switches.
+- **Broadcast Float32 DSP & Mastering:** In-house ITU-R BS.1770-4 / EBU R128 loudness metering (`-19 LUFS` mono speech-only, `-16 LUFS` stereo with music/SFX), dynamic speech compression, zero-phase centered 4× oversampled `-1.0 dBTP` true-peak limiting, and non-clashing intro/background/outro ducking.
+- **Rich Multi-Format Scripts:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, and inline `[laughter]`/`[sigh]`/CMU phoneme tags.
+- **Two-Level Content-Addressed Caching:** `.podgen_cache/` caches both synthesized turn WAVs (`turns/`) and locked speaker prompts (`prompts/`) with atomic writes and automatic corrupt-entry recovery.
+- **Permissive Core Dependencies:** Only 6 MIT/BSD runtime dependencies (`click`, `numpy`, `scipy`, `soundfile`, `pyyaml`, `python-dotenv`). `WAV`, `FLAC`, and `OGG` work natively without `ffmpeg`.
+
+---
 
 ## Installation
 
-### Prerequisites
+### Core Package (Pure CPU Audio Engine + `fake` Provider)
 
-1. **Python 3.8+** required
-2. **FFmpeg** for audio processing:
-
-   ```bash
-   # macOS
-   brew install ffmpeg
-
-   # Ubuntu/Debian
-   sudo apt update && sudo apt install ffmpeg
-
-   # Windows
-   # Download from https://ffmpeg.org/download.html
-   ```
-
-### Install PodGen
-
-#### Option 1: Using uv (Recommended)
+Using [`uv`](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
-# Clone the repository
 git clone https://github.com/sandeepkv93/podgen.git
 cd podgen
-
-# Create virtual environment and install dependencies
 uv sync
-
-# Activate the virtual environment
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Or install in development mode with dev dependencies
-uv sync --extra dev
 ```
 
-#### Option 2: Using pip
+Or using `pip`:
 
 ```bash
-# Clone the repository
 git clone https://github.com/sandeepkv93/podgen.git
 cd podgen
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Or install in development mode
 pip install -e .
 ```
 
-### TTS Provider Setup
+### Installing OmniVoice & Text Normalization
 
-#### System TTS (Free - macOS/Windows/Linux)
-
-No setup required! Uses your system's built-in text-to-speech engine.
-- **macOS**: Uses the `say` command with voices like Alex, Samantha, etc.
-- **Windows**: Uses SAPI voices
-- **Linux**: Uses espeak or festival
-
-#### ElevenLabs (Premium - Recommended for Quality)
-
-1. Sign up at [ElevenLabs](https://elevenlabs.io/)
-2. Get your API key from the dashboard
-3. Set environment variable:
-   ```bash
-   export ELEVENLABS_API_KEY="your-api-key-here"
-   ```
-
-#### Coqui TTS (Open Source)
+PodGen keeps PyTorch and OmniVoice optional so CLI inspection (`podgen --help`, `podgen validate`, `podgen voices`) and testing remain lightweight:
 
 ```bash
-pip install TTS
+# Install OmniVoice TTS support (downloads PyTorch + omnivoice>=0.2.1)
+uv sync --extra omnivoice
+# or with pip:
+pip install "podgen[omnivoice]"
+
+# Optional: English/Chinese text normalization (WeTextProcessing / tn)
+uv sync --extra tn
+# or with pip:
+pip install "podgen[tn]"
 ```
 
-#### Bark (Open Source)
+- **PyTorch Accelerator Note:** Install the PyTorch build matching your CUDA/XPU/MPS/CPU environment (see [pytorch.org](https://pytorch.org/get-started/locally/)) if you need GPU acceleration.
+- **macOS Apple Silicon (`arm64`) `podgen[tn]` Note:** `WeTextProcessing` depends on `pynini`, which frequently requires conda-forge wheels on `arm64`:
+  ```bash
+  conda install -c conda-forge pynini
+  pip install "podgen[tn]"
+  ```
+
+### Optional FFmpeg (MP3 / M4A / OPUS Export & Embedded FLAC/OGG Chapters)
+
+`WAV`, `FLAC`, and `OGG` export natively via `soundfile` with zero external binaries. Install `ffmpeg` to enable `.mp3`, `.m4a`, `.opus` export and embedded Vorbis chapter markers in `.flac`/`.ogg`:
 
 ```bash
-pip install git+https://github.com/suno-ai/bark.git
+# Ubuntu / Debian
+sudo apt update && sudo apt install ffmpeg
+
+# macOS
+brew install ffmpeg
+
+# Windows
+winget install Gyan.FFmpeg
 ```
+
+---
 
 ## Quick Start
 
-### 1. Create a Script File
+### 1. Dry Run Instantly with the Built-In `fake` Provider
 
-Create a text file with your podcast script:
-
-```txt
-Episode Title: The Future of AI
-Intro Music: intro.mp3
-
-Alex: Welcome back to "Tech Talk Today". I'm Alex, and today we're diving deep into artificial intelligence.
-
-Ben: Hey everyone! Ben here. Alex, AI is everywhere these days. What's really driving this revolution?
-
-Segment 1: The Current State of AI
-
-Alex: Well Ben, I think we're seeing three major factors...
-
-Ben: That's fascinating! And what about the challenges we're facing?
-```
-
-### 2. Generate Your Podcast
+`example_script.txt` works out of the box with zero external audio files:
 
 ```bash
-# Basic usage with default voices (uses system TTS by default)
-uv run python cli.py --script my_script.txt --out podcast.mp3
-
-# Or without uv
-python cli.py --script my_script.txt --out podcast.mp3
-
-# Specify custom voices for speakers
-uv run python cli.py --script my_script.txt --out podcast.mp3 \
-                     --speaker-map "Alex=elevenlabs:adam,Ben=system:samantha"
-
-# Add intro and outro music
-uv run python cli.py --script my_script.txt --out podcast.mp3 \
-                     --intro-music intro.mp3 --outro-music outro.mp3 \
-                     --speaker-map "Alex=elevenlabs:adam,Ben=bark:announcer"
+uv run podgen validate example_script.txt
+uv run podgen generate example_script.txt --provider fake -o episode.wav
 ```
 
-## Usage
-
-### Command Line Options
+### 2. Generate Real Speech with OmniVoice
 
 ```bash
-podgen [OPTIONS]
-
-Options:
-  -s, --script PATH           Path to the podcast script file [required]
-  -o, --out PATH             Path to output audio file [required]
-  -m, --speaker-map TEXT     Speaker to voice mapping
-  --intro-music PATH         Path to intro music file (mp3/wav)
-  --outro-music PATH         Path to outro music file (mp3/wav)
-  --background-music PATH    Path to background music file (mp3/wav)
-  --segment-split            Generate separate files for each segment
-  --speed FLOAT              Speech rate adjustment (1.0 = normal)
-  --pause-scale FLOAT        Scale pause durations
-  --preview-voices           Preview available voices for each provider
-  --export-json PATH         Export parsed script as JSON
-  -v, --verbose              Verbose output
-  --help                     Show this message and exit
+uv run podgen generate example_script.txt \
+  --provider omnivoice \
+  --voice "Alex=host_male" \
+  --voice "Ben=deep_male" \
+  -o episode.mp3
 ```
 
-### Script Format
+---
 
-Your script should follow this format:
+## Voice Modes & Closed-Vocabulary Voice Design
 
-```txt
-Episode Title: Your Episode Title (optional)
-Intro Music: path/to/intro.mp3 (optional)
-Outro Music: path/to/outro.mp3 (optional)
+Map speakers via YAML frontmatter (`voices:`), `--voices cast.yaml`, or repeatable `--voice "<Speaker>=<spec>"` flags:
 
-Speaker1: Dialog text here...
+| Mode | `--voice` Syntax | Description |
+|---|---|---|
+| **Preset** | `Alex=host_male` or `Alex=preset:host_male` | Selects one of the 17 validated built-in presets. |
+| **Design** | `Alex=design:male, middle-aged, low pitch, british accent` | Custom closed-vocabulary attributes validated pre-load. |
+| **Clone** | `Ben=clone:ben_ref.wav` or `Ben=clone:ben_ref.wav\|ref_text=Hello world.` | Clones voice from a clean 3–10 s reference clip (`<= 30s` with `ref_text`). |
+| **Profile** | `Alex=profile:voices/Alex.pt` | Loads a pre-saved locked `.pt` profile directly. |
+| **Auto** | `Alex=auto` (or omit speaker) | Deterministically cycles through EN or language-neutral presets. |
 
-Speaker2: Response text here...
+### Exact Closed-Vocabulary Voice Design Table
 
-Segment 1: Topic Name (optional segment headers)
+`k2-fsa/OmniVoice` uses a **strict closed vocabulary** (open-ended adjectives like `"warm"`, `"calm"`, or `"adult"` are rejected pre-load with close-match suggestions). Use at most one token per category, and never mix an English accent with a Chinese dialect:
 
-Speaker1: More dialog...
-```
+| Category | English Tokens | Chinese Tokens |
+|---|---|---|
+| **Gender** | `male`, `female` | `男`, `女` |
+| **Age** | `child`, `teenager`, `young adult`, `middle-aged`, `elderly` | `儿童`, `少年`, `青年`, `中年`, `老年` |
+| **Pitch** | `very low pitch`, `low pitch`, `moderate pitch`, `high pitch`, `very high pitch` | `极低音调`, `低音调`, `中音调`, `高音调`, `极高音调` |
+| **Style** | `whisper` | `耳语` |
+| **Accent (EN-only, 10)** | `american accent`, `british accent`, `australian accent`, `chinese accent`, `canadian accent`, `indian accent`, `korean accent`, `portuguese accent`, `russian accent`, `japanese accent` | *(none)* |
+| **Dialect (ZH-only, 12)** | *(none)* | `河南话`, `陕西话`, `四川话`, `贵州话`, `云南话`, `桂林话`, `济南话`, `石家庄话`, `甘肃话`, `宁夏话`, `青岛话`, `东北话` |
 
-**Key Points:**
+### 17 Built-In Presets
 
-- Speaker names should be followed by a colon and space
-- Segment headers are optional but help organize content
-- Metadata lines (Episode Title, Intro Music, etc.) are optional
+- **English Auto-Cycle (8):** `host_male`, `cohost_female`, `deep_male`, `bright_female`, `australian_male`, `canadian_female`, `elder_narrator`, `indian_host`
+- **Language-Neutral Auto-Cycle (6, accent-free for non-EN scripts):** `neutral_male_1`, `neutral_female_1`, `neutral_male_2`, `neutral_female_2`, `neutral_male_3`, `neutral_female_3`
+- **Specialty (3):** `whisper_female`, `zh_male`, `zh_female`
 
-### Voice Mapping
-
-Map speakers to specific TTS voices using the `--speaker-map` option:
+Inspect live providers, presets, and closed-vocabulary tokens anytime with:
 
 ```bash
-# Format: "SpeakerName=provider:voice_id"
---speaker-map "Alex=elevenlabs:adam,Ben=coqui:en_us_001,Sarah=bark:woman_1"
+uv run podgen voices
+uv run podgen voices --json
 ```
 
-**Available Providers:**
+---
 
-- `system`: alex, samantha, tom, karen, fred (macOS), plus Windows/Linux system voices
-- `elevenlabs`: adam, antoni, arnold, bella, domi, elli, josh, rachel, sam
-- `coqui`: en_us_001, en_us_002, jenny, male_01, female_01
-- `bark`: announcer, storyteller, person_a, person_b, woman_1, man_1, old_man
+## Script Formats & Directives
 
-### Preview Available Voices
+PodGen parses `.txt`, `.md` (with optional `--- ... ---` YAML frontmatter), `.yaml`/`.yml`, and lossless `.json` scripts.
+
+### Plain-Text / Markdown + YAML Frontmatter
+
+```markdown
+---
+title: "Systems Engineering Deep Dive"
+show: "PodGen Radio"
+author: "Alex & Ben"
+language: "en"
+target_lufs: -16.0
+speed: 1.0
+pause_scale: 1.0
+denoise: true
+voices:
+  Alex:
+    mode: design
+    preset: host_male
+  Ben:
+    mode: clone
+    ref_audio: refs/ben.wav
+    ref_text: "Good afternoon everyone, welcome back to the show."
+---
+@chapter Introduction
+Alex: Welcome back to PodGen Radio! [laughter] Today we are exploring audio pipelines.
+  Note: indent continuation lines (such as "Note:") by 2+ spaces so they stay
+  attached to Alex instead of being parsed as a new speaker label.
+
+@pause 750ms
+@sfx assets/chime.wav gain=-8.0 mode=insert
+
+@speed 1.15
+@lang es
+Ben: Hola amigos, bienvenidos al episodio de hoy.
+@speed reset
+@lang reset
+```
+
+### Supported Directives & Inline Tags
+
+- **Chapters:** `@chapter <Title>` or legacy `Segment <N>: <Title>`
+- **Pauses:** `@pause <float>[s|ms]` (`0 < duration <= 30.0s`, exact duration unscaled by `--pause-scale`)
+- **Sound Effects:** `@sfx <path> [gain=<dB>] [mode=insert|overlay]` (`gain` in `[-60.0, 12.0]` dB relative to `target_lufs`; `insert` reserves a timeline slot with `0.25s * pause_scale` neighbor gaps, `overlay` mixes at the next turn start or cursor)
+- **Sticky Speed / Language:** `@speed <0.25..4.0|reset>` and `@lang <code_or_name|reset>`
+- **Comments:** Full-line `# ...` comments (note: Markdown `##` headers are treated as comments, use `@chapter` for chapters)
+- **Inline Non-Verbal Tags (13):** `[laughter]`, `[sigh]`, `[confirmation-en]`, `[question-en]`, `[question-ah]`, `[question-oh]`, `[question-ei]`, `[question-yi]`, `[surprise-ah]`, `[surprise-oh]`, `[surprise-wa]`, `[surprise-yo]`, `[dissatisfaction-hnn]`
+- **Inline CMU ARPAbet Phonemes:** e.g. `[B EY1 S]`
+- **Short-Tag Caution:** Using a non-verbal tag like `[laughter]` in an utterance with `< 8` non-tag words (`< 16` CJK chars) emits a `NONVERBAL_SHORT_TURN` warning because OmniVoice can produce a low-frequency drone on very short tagged clips.
+
+### Lossless YAML / JSON Export
 
 ```bash
-uv run python cli.py --preview-voices
-# Or: python cli.py --preview-voices
+uv run podgen validate episode.txt --export-json episode.json --strict
 ```
 
-This will show all available TTS providers and their voices.
+---
 
-## Examples
+## Mastering, Mixing & Export
 
-### Basic Podcast Generation
+1. **Auto Audio Geometry (`--sample-rate auto`, `--channels auto`):** Speech-only episodes render at `24000 Hz` mono (`-19.0 LUFS` default). Adding any music or `@sfx` upgrades output to `44100 Hz` or `48000 Hz` stereo (`-16.0 LUFS` default).
+2. **6-Stage Mastering Chain:** Channel-aware per-turn speech normalization (`-3.0103 dB` mono→stereo alignment) → speech-bus envelope compression → pre-mix LUFS re-alignment → non-clashing intro/background/outro music & `@sfx` mixing → final LUFS alignment → zero-phase centered 4× oversampled `-1.0 dBTP` true-peak limiter (`0`-sample latency).
+3. **Speech-Bus Ducking:** Background music plays strictly between intro end and outro start (never clashing with intro/outro), ducking smoothly under active speech (`-18 dB` base offset, `-10 dB` ducking depth).
+4. **Embedded Metadata & `--chapter-split`:** Exports embed episode metadata (`title`, `artist`, `album`, `comment`, `date`, `language`) and chapters (`ID3v2` `CHAP`/`CTOC` on MP3, QuickTime/MP4 chapters on M4A, Vorbis `CHAPTERxxx` comments on FLAC/OGG/OPUS). Passing `--chapter-split` also writes collision-proof `{stem}_{idx:02d}_{slug}.{ext}` chapter files (`00_opening` for pre-chapter turns, `01_episode` if no chapters exist).
 
-```bash
-# Using system TTS (free)
-uv run python cli.py -s interview.txt -o interview_podcast.mp3 \
-                     -m "Host=system:alex,Guest=system:samantha"
+---
 
-# Using premium voices
-uv run python cli.py -s interview.txt -o interview_podcast.mp3 \
-                     -m "Host=elevenlabs:adam,Guest=elevenlabs:bella"
+## Caching & Turn 1 Anchor Behavior
+
+PodGen caches synthesized turns and locked voice prompts in `.podgen_cache/` (`turns/<sha256>.{wav,json}` and `prompts/<sha256>.{pt,json}`):
+
+- **Identical Re-Runs:** 100% cache hits skip both model loading and synthesis (`0` TTS calls).
+- **Editing Turn 7 (or Later Turns):** Turns 1–6 hit cache while Turn 7 loads `<prompt_key>.pt` (or recovers the prompt from the cached Turn 1 WAV if `.pt` was deleted) and synthesizes only Turn 7 with the identical speaker timbre.
+- **Editing Turn 1 (or Anchor Turn):** For `design`/`auto` speakers with `lock_voice=True`, Turn 1 is normally the speaker's Tier 1 voice anchor. Editing Turn 1 generates a new anchor and therefore busts downstream turn keys for that speaker.
+- **Reusing Voices Across Episodes (`--save-voices-dir` / `voice-create`):** Export locked `.pt` profiles with `--save-voices-dir ./voices` (or `podgen voice-create -o alex.pt ...`) and reference them with `--voice "Alex=profile:voices/Alex.pt"` so every episode shares the exact same voice regardless of Turn 1 edits.
+- **Bypass Caching:** Pass `--no-cache` or choose a custom directory with `--cache-dir /path/to/cache`.
+
+---
+
+## CLI & Python API Reference
+
+### Subcommands
+
+| Command | Purpose |
+|---|---|
+| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode. |
+| `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--strict`, `--export-json`). |
+| `podgen voices` | List available TTS providers, 17 presets, and 6 closed-vocabulary categories (`--json`). |
+| `podgen voice-create -o <OUT.pt>` | Create and save a reusable locked `.pt` voice profile (`--ref-audio`, `--design`, or `--preset`, optional `--audition <WAV>`). |
+
+> **Migrating from v1:** Legacy root flags (`-s`, `--script`, `--speaker-map`, `--preview-voices`, `--export-json`) were removed in v2.0 and exit with code `2` and a migration hint.
+
+### Configuration Precedence & `.env`
+
+Precedence (highest → lowest):
+1. Inline directives (`@speed`, `@lang`)
+2. Per-speaker `VoiceProfile` settings
+3. Explicit CLI flags (`ParameterSource.COMMANDLINE` — omitted flags never override lower levels)
+4. Script YAML frontmatter / plain-text header lines
+5. Environment variables / `.env` (`PODGEN_PROVIDER`, `PODGEN_MODEL`, `PODGEN_DEVICE`, `PODGEN_DTYPE`, `PODGEN_LANGUAGE`, `PODGEN_SPEED`, `PODGEN_PAUSE_SCALE`, `PODGEN_TARGET_LUFS`, `PODGEN_NUM_STEP`, `PODGEN_CACHE_DIR`)
+6. Built-in defaults
+
+### Python API
+
+`import podgen` has zero import-time side effects (no `print()`, no `.env` loading, and no `torch`, `omnivoice`, or `click` imports):
+
+```python
+from pathlib import Path
+from podgen import (
+    FakeTTSProvider,
+    PipelineConfig,
+    PodcastPipeline,
+    VoiceProfile,
+)
+
+config = PipelineConfig(
+    output_path=Path("episode.wav"),
+    voices={
+        "Alex": VoiceProfile(mode="design", preset="host_male"),
+        "Ben": VoiceProfile(mode="design", instruct="male, middle-aged, low pitch, british accent"),
+    },
+    target_lufs=-19.0,
+)
+
+with FakeTTSProvider() as provider:
+    pipeline = PodcastPipeline(config, provider=provider)
+    result = pipeline.run(Path("example_script.txt"))
+    print(f"Exported {result.output_path} ({result.duration_s:.2f}s, {result.integrated_lufs:.1f} LUFS)")
 ```
 
-### Professional Production
+---
 
-```bash
-uv run python cli.py -s script.txt -o professional_podcast.mp3 \
-                     --intro-music assets/intro.mp3 \
-                     --outro-music assets/outro.mp3 \
-                     --background-music assets/ambient.mp3 \
-                     --speaker-map "Alex=elevenlabs:adam,Ben=bark:announcer" \
-                     --speed 1.05 \
-                     --segment-split \
-                     --verbose
-```
+## Hardware & Offline Mode
 
-### Export Script Analysis
+- **Accelerators & Precision:** `--device auto` selects `cuda > xpu > mps > cpu`. `--dtype auto` uses `float16` on CUDA/XPU and `float32` on MPS/CPU (explicit `float16` on CPU is rejected pre-load to prevent NaN/crash issues).
+- **GPU vs CPU Speed:** OmniVoice runs well above real-time on modern NVIDIA GPUs (`CUDA`, `float16`), whereas CPU inference (`float32`) is substantially slower (`>1×` real-time factor depending on core count and `--num-step`). Lower `--num-step` (e.g. `16–24`) for faster drafts.
+- **Offline / Mirror Mode:** Pre-download `k2-fsa/OmniVoice` locally and pass `--model /path/to/local/OmniVoice` (or set `PODGEN_MODEL`), or configure `HF_ENDPOINT=https://hf-mirror.com` in `.env` / environment.
 
-```bash
-uv run python cli.py -s script.txt -o podcast.mp3 \
-                     --export-json script_analysis.json \
-                     --verbose
-```
+---
 
-## Advanced Features
+## Licensing & Responsible Use
 
-### Custom Timing
+PodGen's own code is MIT-licensed, while the default `OmniVoice` backend brings upstream model and tokenizer licenses that carry **non-commercial** and **usage-tier** restrictions. Review all four rows before deploying or distributing generated audio:
 
-- `--speed`: Adjust speech rate (0.8 = slower, 1.2 = faster)
-- `--pause-scale`: Scale all pauses (0.5 = shorter pauses, 2.0 = longer pauses)
+| Component | License | Commercial Use & Key Conditions |
+|---|---|---|
+| **PodGen** (`sandeepkv93/podgen`) | **MIT** | Permissive; commercial use allowed for PodGen source code. |
+| **OmniVoice code** (`k2-fsa/OmniVoice`) | **Apache-2.0** | Permissive open-source library code. |
+| **OmniVoice pretrained weights** (`huggingface.co/k2-fsa/OmniVoice`) | **CC-BY-NC** | **Non-commercial use only** (research/personal use; no commercial weights checkpoint is published). |
+| **Bundled Audio Tokenizer** (`bosonai/higgs-audio-v2-tokenizer`) | **Boson Higgs Audio 2 Community License** | Attribution required; limited to ≤100,000 annual active users without an expanded license. |
 
-### Segment Splitting
+### Voice Cloning Ethics & Consent Notice
 
-Use `--segment-split` to generate individual audio files for each segment, useful for:
-
-- Editing individual sections
-- Social media clips
-- Chapter markers
-
-### Background Music
-
-Background music will be automatically:
-
-- Reduced in volume to not overpower speech
-- Looped to match podcast duration
-- Faded in/out appropriately
-
-## Troubleshooting
-
-### Common Issues
-
-1. **"ElevenLabs API key not configured"**
-
-   ```bash
-   export ELEVENLABS_API_KEY="your-key-here"
-   ```
-
-2. **"FFmpeg not found"**
-
-   - Install FFmpeg for your system (see installation section)
-
-3. **"TTS provider not available"**
-
-   - Check provider-specific installation requirements
-   - Use `--preview-voices` to see available providers
-
-4. **Poor audio quality**
-   - Use ElevenLabs for highest quality (requires API key)
-   - Ensure input script has proper punctuation for natural pauses
-
-### Performance Tips
-
-- **System TTS**: Fastest generation, free, good quality (local)
-- **ElevenLabs**: Fast generation, highest quality (cloud-based, requires API key)
-- **Coqui TTS**: Good quality, runs locally, moderate speed
-- **Bark**: Very expressive, runs locally, slower generation
-
-## Development & Testing
-
-### Running Tests
-
-```bash
-# Using UV (recommended)
-uv run pytest
-
-# Or with pip
-pytest
-
-# Run with verbose output
-uv run pytest -v
-
-# Run specific test file
-uv run pytest tests/test_audio_mixer.py
-```
-
-### Test Coverage
-
-The project has **191 comprehensive tests** covering:
-- All TTS providers (ElevenLabs, Coqui, Bark, System)
-- Audio processing pipeline (mixing, normalization, segments)
-- CLI interface and configuration
-- Script parsing and error handling
-- Edge cases and error scenarios
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable (`tests/` directory)
-5. Run the test suite: `uv run pytest`
-6. Submit a pull request
-
-## License
-
-MIT License - see LICENSE file for details.
-
-## Acknowledgments
-
-- [ElevenLabs](https://elevenlabs.io/) for high-quality TTS API
-- [Coqui TTS](https://github.com/coqui-ai/TTS) for open-source TTS
-- [Bark](https://github.com/suno-ai/bark) for expressive voice synthesis
-- [Pydub](https://github.com/jiaaro/pydub) for audio processing
-- System TTS providers (macOS `say`, Windows SAPI, Linux espeak) for accessible voice synthesis
+- **Explicit Consent Only:** Never use `clone:` or `voice-create --ref-audio` to clone a real person's voice without their clear, informed consent.
+- **No Impersonation or Deception:** Do not use generated audio for fraud, defamation, misleading political/news impersonation, or bypassing voice-biometric authentication.
+- **Disclosure:** Clearly disclose synthetic or AI-generated voices to listeners in podcast metadata, show notes, or spoken intros.
