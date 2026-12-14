@@ -1,62 +1,87 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "podgen"
-version = "1.0.0"
-description = "A CLI tool to generate podcasts from scripts using high-quality TTS"
+version = "2.0.0"
+description = "Multi-speaker AI podcast generator powered by OmniVoice TTS with broadcast EBU R128 mastering"
 readme = "README.md"
-requires-python = ">=3.9,<3.12"
-license = {text = "MIT"}
+license = { text = "MIT" }
+requires-python = ">=3.10"
 authors = [
-    {name = "AI Assistant"}
+    { name = "Sandeep Vishnu", email = "sandeepkv93@gmail.com" },
 ]
+keywords = ["podcast", "tts", "omnivoice", "audio", "speech", "mastering", "lufs"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
 dependencies = [
-    "pydub>=0.25.1",
-    "requests>=2.31.0",
-    "click>=8.1.0",
-    "tqdm>=4.64.0,<4.67.0",
-    "elevenlabs>=0.2.26",
-    "TTS>=0.19.0,<0.23.0",
-    "bark>=0.1.0",
-    "numpy>=1.22.0,<1.26.0",
-    "librosa>=0.10.0",
-    "ffmpeg-python>=0.2.0",
-    "mutagen>=1.47.0",
-    "python-dotenv>=1.0.0",
+    "click>=8.1.7",
+    "numpy>=1.26.0,<3.0",
+    "scipy>=1.11.0",
+    "soundfile>=0.12.1",
+    "pyyaml>=6.0.1",
+    "python-dotenv>=1.0.1",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=7.0.0",
-    "black>=22.0.0",
-    "flake8>=5.0.0",
-    "mypy>=1.0.0",
-]
+omnivoice = ["omnivoice>=0.2.1"]
+tn = ["omnivoice[tn]>=0.2.1"]
+
+[project.urls]
+Homepage = "https://github.com/sandeepkv93/podgen"
+Repository = "https://github.com/sandeepkv93/podgen"
+Issues = "https://github.com/sandeepkv93/podgen/issues"
 
 [project.scripts]
-podgen = "cli:main"
+podgen = "podgen.cli:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "types-PyYAML>=6.0.12",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["audio", "tts", "utils"]
-include = ["cli.py", "main.py"]
+packages = ["src/podgen"]
 
-[tool.uv]
-dev-dependencies = [
-    "pytest>=7.0.0",
-    "black>=22.0.0",
-    "flake8>=5.0.0",
-    "mypy>=1.0.0",
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = ["podgen"]
+
+[[tool.mypy.overrides]]
+module = ["soundfile.*", "scipy.*", "omnivoice.*", "torch.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not omnivoice' --strict-markers"
+markers = [
+    "omnivoice: requires real k2-fsa/OmniVoice model weights (~3.27 GB download)",
+    "ffmpeg: requires system ffmpeg/ffprobe binaries on PATH",
 ]
