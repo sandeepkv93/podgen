@@ -16,7 +16,7 @@ import soundfile as sf
 
 from podgen.audio.buffer import AudioBuffer
 from podgen.audio.io import load_audio
-from podgen.exceptions import AudioProcessingError, CacheError
+from podgen.exceptions import AudioProcessingError, CacheError, MissingDependencyError
 from podgen.models import VoiceHandle, VoiceMode
 from podgen.tts.base import TTSProvider
 
@@ -231,6 +231,7 @@ class PodgenCache:
             ValueError,
             TypeError,
             AudioProcessingError,
+            MissingDependencyError,
             CacheError,
         ):
             logger.warning("Corrupt cache entry %s; regenerating", turn_key)

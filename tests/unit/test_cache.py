@@ -287,3 +287,31 @@ def test_get_prompt_path_allows_non_fake_json_prompt_and_rejects_fake_cross_load
     pt_path.write_text("{broken json", encoding="utf-8")
     assert cache.get_prompt_path("omni_json") is None
     assert not pt_path.exists()
+
+
+def test_get_turn_corrupt_wav_recovery_without_ffmpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    cache = PodgenCache(tmp_path / ".podgen_cache")
+    buf = AudioBuffer(samples=np.full((1200, 1), 0.1, dtype=np.float32), sample_rate=24000)
+
+    for t_key, corrupt_bytes in (
+        ("corrupt_bytes_no_ffmpeg", b"not-a-wav-file"),
+        ("empty_wav_no_ffmpeg", b""),
+    ):
+        wav_path = cache.save_turn(t_key, buf)
+        meta_path = cache.turns_dir / f"{t_key}.json"
+        wav_path.write_bytes(corrupt_bytes)
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="podgen.cache"):
+            assert cache.get_turn(t_key) is None
+        assert f"Corrupt cache entry {t_key}; regenerating" in caplog.text
+        assert not wav_path.exists()
+        assert not meta_path.exists()
