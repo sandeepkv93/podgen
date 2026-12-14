@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from podgen.audio.buffer import AudioBuffer
+from podgen.audio.io import export_audio, load_audio
 from podgen.audio.loudness import measure_integrated_lufs, measure_true_peak_dbtp
 from podgen.audio.mastering import (
     align_final_lufs,
@@ -130,6 +132,23 @@ class TestZeroPhaseTruePeakLimiter:
         lim1 = limit_true_peak(one_frame, ceiling_dbtp=-1.0)
         assert lim1.num_frames == 1
         assert measure_true_peak_dbtp(lim1) <= -1.0
+
+    def test_pcm16_export_at_minus_6_lufs_stays_below_minus_1_dbtp(self, tmp_path: Path) -> None:
+        sr = 24000
+        t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+        wave = 0.35 * (
+            np.sin(2.0 * math.pi * 150.0 * t)
+            + 0.45 * np.sin(2.0 * math.pi * 300.0 * t)
+            + 0.2 * np.sin(2.0 * math.pi * 450.0 * t)
+        )
+        buf = AudioBuffer(samples=wave.astype(np.float32), sample_rate=sr)
+        mastered = master_audio(buf, target_lufs=-6.0, ceiling_dbtp=-1.0)
+        assert measure_true_peak_dbtp(mastered) <= -1.001
+
+        wav_path = tmp_path / "loud_pcm16.wav"
+        export_audio(mastered, wav_path)
+        reloaded = load_audio(wav_path)
+        assert measure_true_peak_dbtp(reloaded) <= -1.0
 
 
 class TestTimeStretch:

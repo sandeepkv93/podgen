@@ -734,6 +734,7 @@ class PodcastPipeline:
                                 metadata={"speaker": spk, "mode": prof.mode},
                             )
                         if save_voices_path is not None and spk not in saved_voice_profiles:
+                            save_voices_path.mkdir(parents=True, exist_ok=True)
                             export_path = save_voices_path / speaker_export_filenames[spk]
                             active_provider.save_voice_handle(handle, export_path)
                             saved_voice_profiles[spk] = export_path
@@ -931,9 +932,17 @@ class PodcastPipeline:
             if mix_result.chapters:
                 sr = mix_result.buffer.sample_rate
                 total_frames = mix_result.buffer.num_frames
-                for ch in mix_result.chapters:
-                    start_frame = max(0, min(total_frames, round(ch.start_s * sr)))
-                    end_frame = max(start_frame, min(total_frames, round(ch.end_s * sr)))
+                chapters = mix_result.chapters
+                n_chapters = len(chapters)
+                for idx_pos, ch in enumerate(chapters):
+                    start_frame = (
+                        0 if idx_pos == 0 else max(0, min(total_frames, round(ch.start_s * sr)))
+                    )
+                    end_frame = (
+                        total_frames
+                        if idx_pos == n_chapters - 1
+                        else max(start_frame, min(total_frames, round(ch.end_s * sr)))
+                    )
                     ch_buf = mix_result.buffer.slice_frames(start_frame, end_frame)
                     if ch_buf.num_frames > 0:
                         ch_buf = ch_buf.fade_in(0.005).fade_out(0.005)

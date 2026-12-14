@@ -149,6 +149,7 @@ def test_cli_validate_strict_export_json_and_invalid_instruct(tmp_path: Path) ->
         ],
     )
     assert res_ok.exit_code == 0, res_ok.output
+    assert "Speakers: 1 (Alex)" in res_ok.output
     assert exported.is_file()
     data = json.loads(exported.read_text(encoding="utf-8"))
     assert data["items"][0]["text"] == "Hi [laughter]."

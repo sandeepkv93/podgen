@@ -565,3 +565,61 @@ def test_fail_fast_missing_output_extension_with_dot_dir_and_parsed_script_gener
     )
     assert res.output_path == out_wav
     assert out_wav.is_file()
+
+
+def test_chapter_split_with_intro_and_outro_preserves_full_duration(tmp_path: Path) -> None:
+    sr = 44100
+    t_music = np.arange(sr * 3, dtype=np.float64) / float(sr)
+    bed = np.tile((0.2 * np.sin(2.0 * np.pi * 440.0 * t_music)).astype(np.float32)[:, None], (1, 2))
+    intro_wav = tmp_path / "intro.wav"
+    outro_wav = tmp_path / "outro.wav"
+    sf.write(str(intro_wav), bed, sr)
+    sf.write(str(outro_wav), bed, sr)
+
+    script = tmp_path / "split_music.txt"
+    script.write_text(
+        "Alex: Opening remarks before chapter one.\n"
+        "@chapter Chapter One\n"
+        "Ben: Main topic discussion.\n"
+        "@chapter Chapter Two\n"
+        "Alex: Closing remarks before outro.\n",
+        encoding="utf-8",
+    )
+    out_wav = tmp_path / "episode.wav"
+    res = PodcastPipeline(FakeTTSProvider()).run(
+        script,
+        PipelineConfig(
+            output_path=out_wav,
+            intro_music=intro_wav,
+            outro_music=outro_wav,
+            chapter_split=True,
+            no_cache=True,
+        ),
+    )
+    assert len(res.chapter_files) == 3
+    split_sum = sum(load_audio(p).duration_s for p in res.chapter_files)
+    assert abs(split_sum - res.duration_s) <= 0.05
+
+
+def test_save_voices_dir_creates_directory_before_provider_save_handle(tmp_path: Path) -> None:
+    class _NoMkdirProvider(_ConfigurableTestDouble):
+        def save_voice_handle(self, handle: VoiceHandle, path: Path) -> None:
+            path.write_text(f"{handle.speaker}\n", encoding="utf-8")
+
+    voices_dir = tmp_path / "nested" / "voices_out"
+    assert not voices_dir.exists()
+    script = tmp_path / "s.txt"
+    script.write_text(
+        "Alex: Testing directory creation for saved voice handles.\n", encoding="utf-8"
+    )
+
+    res = PodcastPipeline(_NoMkdirProvider()).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "out.wav",
+            save_voices_dir=voices_dir,
+            no_cache=True,
+        ),
+    )
+    assert (voices_dir / "Alex.pt").is_file()
+    assert res.saved_voice_profiles["Alex"] == voices_dir / "Alex.pt"

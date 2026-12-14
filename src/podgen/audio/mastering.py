@@ -219,7 +219,8 @@ def limit_true_peak(
     if buf.is_silent or buf.num_frames == 0:
         return buf
 
-    ceiling_lin = 10.0 ** (ceil_db / 20.0)
+    effective_ceil_db = ceil_db - 0.002
+    ceiling_lin = 10.0 ** (effective_ceil_db / 20.0)
     n = buf.num_frames
     ch = buf.num_channels
     samples_f64 = buf.samples.astype(np.float64)
@@ -282,7 +283,7 @@ def limit_true_peak(
     out = AudioBuffer(samples=limited, sample_rate=buf.sample_rate)
 
     residual_dbtp = measure_true_peak_dbtp(out)
-    if math.isfinite(residual_dbtp) and residual_dbtp > ceil_db:
+    if math.isfinite(residual_dbtp) and residual_dbtp > effective_ceil_db:
         residual_peak = 10.0 ** (residual_dbtp / 20.0)
         trim_factor = (ceiling_lin * (1.0 - 1e-6)) / residual_peak
         trimmed = (out.samples.astype(np.float64) * trim_factor).astype(np.float32)

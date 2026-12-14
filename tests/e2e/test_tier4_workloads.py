@@ -226,7 +226,9 @@ def test_t4_workload_cloned_host_series_episode1_and_episode2(run_podgen, tmp_pa
     ep1 = write_script(
         tmp_path,
         "ep1.txt",
-        "Host: Welcome to Episode One of our cloned host series.\nGuest: Happy to be on the first episode.\n",
+        "@chapter Episode One\n"
+        "Host: Welcome to Episode One of our cloned host series.\n"
+        "Guest: Happy to be on the first episode.\n",
     )
     w1 = tmp_path / "ep1.wav"
     run_podgen(
@@ -257,7 +259,7 @@ def test_t4_workload_cloned_host_series_episode1_and_episode2(run_podgen, tmp_pa
     ep1_host = write_script(
         tmp_path,
         "ep1_host.txt",
-        "Host: Welcome to Episode One of our cloned host series.\n",
+        "@chapter Episode One\nHost: Welcome to Episode One of our cloned host series.\n",
     )
     w1_host = tmp_path / "ep1_host.wav"
     run_podgen(
@@ -282,7 +284,7 @@ def test_t4_workload_cloned_host_series_episode1_and_episode2(run_podgen, tmp_pa
     ep2 = write_script(
         tmp_path,
         "ep2.txt",
-        "Host: Welcome back to Episode Two using our saved speaker profile.\n",
+        "@chapter Episode Two\nHost: Welcome back to Episode Two using our saved speaker profile.\n",
     )
     w2 = tmp_path / "ep2.wav"
     run_podgen(
@@ -492,8 +494,23 @@ def test_t4_workload_no_ffmpeg_lossless_flac_mastering_and_split(
     info = read_audio_file(out_flac)
     assert abs(independent_lufs(info.samples, info.sample_rate) - (-16.0)) <= 0.8
     assert independent_true_peak_dbtp(info.samples) <= -1.0
-    assert measure_band_rms_db(info.samples, info.sample_rate, 3200.0, 3800.0) > -40.0
     s_start, _ = find_active_band_bounds_s(info.samples, info.sample_rate)
+    solo_intro_sfx_db = measure_band_rms_db(
+        info.samples, info.sample_rate, 3200.0, 3800.0, start_s=0.2, end_s=1.2
+    )
+    peak_sfx_window_db = max(
+        measure_band_rms_db(
+            info.samples,
+            info.sample_rate,
+            3200.0,
+            3800.0,
+            start_s=float(t0),
+            end_s=float(t0) + 0.30,
+        )
+        for t0 in np.arange(s_start, max(s_start + 0.1, info.duration_s - 0.30), 0.15)
+    )
+    assert peak_sfx_window_db > -30.0
+    assert peak_sfx_window_db - solo_intro_sfx_db >= 20.0
     assert (
         estimate_ducking_delta_db(
             info.samples,

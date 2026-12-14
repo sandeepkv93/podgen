@@ -291,10 +291,25 @@ def test_t3_intro_bg_outro_and_sfx_insert_full_mix(run_podgen, tmp_path: Path) -
         measure_band_rms_db(info.samples, info.sample_rate, 2200.0, 2800.0, start_s=0.2, end_s=1.2)
         < -45.0
     )
-    # Chime 3500 Hz present
-    assert measure_band_rms_db(info.samples, info.sample_rate, 3200.0, 3800.0) > -40.0
-    # Ducking of 2500 Hz bg music during speech vs pause
+    # Chime 3500 Hz present (localized sliding 0.35s window vs solo intro baseline)
     s_start, _ = find_active_band_bounds_s(info.samples, info.sample_rate)
+    solo_intro_sfx_db = measure_band_rms_db(
+        info.samples, info.sample_rate, 3200.0, 3800.0, start_s=0.2, end_s=1.2
+    )
+    peak_sfx_window_db = max(
+        measure_band_rms_db(
+            info.samples,
+            info.sample_rate,
+            3200.0,
+            3800.0,
+            start_s=float(t0),
+            end_s=float(t0) + 0.35,
+        )
+        for t0 in np.arange(s_start, max(s_start + 0.1, info.duration_s - 0.35), 0.15)
+    )
+    assert peak_sfx_window_db > -30.0
+    assert peak_sfx_window_db - solo_intro_sfx_db >= 20.0
+    # Ducking of 2500 Hz bg music during speech vs pause
     delta = estimate_ducking_delta_db(
         info.samples,
         info.sample_rate,
@@ -341,7 +356,10 @@ def test_t3_intro_bg_outro_and_sfx_overlay_with_chapters(run_podgen, tmp_path: P
 
 def test_t3_cache_turn7_edit_reuses_prompt_and_turn1_6(run_podgen, tmp_path: Path) -> None:
     cache_dir = tmp_path / ".podgen_cache"
-    turns = [f"Alex: Turn {i} has clean stable dialogue text." for i in range(1, 9)]
+    turns = [
+        f"Alex: Turn {i} has clean stable dialogue text for podcast cache testing."
+        for i in range(1, 9)
+    ]
     script_path = write_script(tmp_path, "eight.txt", "\n".join(turns) + "\n")
     run_podgen(
         [
@@ -406,6 +424,10 @@ def test_t3_cache_turn0_insertion_with_new_speaker_cara(run_podgen, tmp_path: Pa
             str(script_path),
             "--provider",
             "fake",
+            "--voice",
+            "Alex=host_male",
+            "--voice",
+            "Ben=cohost_female",
             "--cache-dir",
             str(cache_dir),
             "-o",
@@ -433,6 +455,12 @@ def test_t3_cache_turn0_insertion_with_new_speaker_cara(run_podgen, tmp_path: Pa
             str(script_path),
             "--provider",
             "fake",
+            "--voice",
+            "Cara=elder_narrator",
+            "--voice",
+            "Alex=host_male",
+            "--voice",
+            "Ben=cohost_female",
             "--cache-dir",
             str(cache_dir),
             "-o",

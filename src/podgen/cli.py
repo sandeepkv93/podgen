@@ -463,8 +463,9 @@ def validate_cmd(
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
 
+    speakers_str = ", ".join(report.speakers) if report.speakers else "none"
     click.echo(
-        f"Script: {script} | Speakers: {len(report.speakers)} | "
+        f"Script: {script} | Speakers: {len(report.speakers)} ({speakers_str}) | "
         f"Turns: {report.turn_count} | Chapters: {report.chapter_count}"
     )
     for issue in report.issues:

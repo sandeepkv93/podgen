@@ -1031,7 +1031,9 @@ def test_a8_pure_silence_music_wavs_safe(run_podgen, tmp_path: Path) -> None:
     ).assert_ok()
     info = read_audio_file(out)
     assert np.all(np.isfinite(info.samples))
-    assert abs(independent_lufs(info.samples, info.sample_rate) - (-16.0)) <= 0.8
+    expected_lufs = -16.0 if info.channels == 2 else -19.0
+    assert abs(independent_lufs(info.samples, info.sample_rate) - expected_lufs) <= 0.8
+    assert independent_true_peak_dbtp(info.samples) <= -1.0
 
 
 def test_a8_cli_music_none_disables_script_music(run_podgen, tmp_path: Path) -> None:
