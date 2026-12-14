@@ -527,8 +527,9 @@ class PodcastPipeline:
             anchor_sel = select_anchor_for_speaker(turns, default_spk_lang, speaker=spk)
             speaker_anchors[spk] = anchor_sel
 
+            eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
             anchor_seed = (
-                derive_anchor_seed(resolved.seed, spk) if resolved.seed is not None else None
+                derive_anchor_seed(eff_speaker_seed, spk) if eff_speaker_seed is not None else None
             )
             speaker_anchor_seeds[spk] = anchor_seed
 
@@ -564,9 +565,10 @@ class PodcastPipeline:
             occ_idx = seen_turn_counts.get(occ_key, 0)
             seen_turn_counts[occ_key] = occ_idx + 1
 
+            eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
             t_seed = (
-                derive_turn_seed(resolved.seed, turn.speaker, turn.text, occ_idx)
-                if resolved.seed is not None
+                derive_turn_seed(eff_speaker_seed, turn.speaker, turn.text, occ_idx)
+                if eff_speaker_seed is not None
                 else None
             )
             eff_speed = resolved.resolve_turn_speed(turn)
@@ -671,6 +673,9 @@ class PodcastPipeline:
 
             try:
                 voice_handles: dict[str, VoiceHandle | None] = {}
+                failed_prepare_errors: dict[
+                    str, TTSSynthesisError | AudioProcessingError | RuntimeError
+                ] = {}
                 total_prep = len(speakers_needing_prepare)
                 for prep_idx, spk in enumerate(speakers_needing_prepare, start=1):
                     self._emit(
@@ -724,6 +729,7 @@ class PodcastPipeline:
                             resolved.on_error,
                             exc,
                         )
+                        failed_prepare_errors[spk] = exc
                         handle = None
 
                     voice_handles[spk] = handle
@@ -742,7 +748,12 @@ class PodcastPipeline:
                             active_provider.save_voice_handle(handle, export_path)
                             saved_voice_profiles[spk] = export_path
 
-                    self._emit("voices", prep_idx, total_prep, f"Prepared voice for '{spk}'.")
+                    voice_msg = (
+                        f"Voice preparation failed for '{spk}'."
+                        if spk in failed_prepare_errors
+                        else f"Prepared voice for '{spk}'."
+                    )
+                    self._emit("voices", prep_idx, total_prep, voice_msg)
 
                 total_turns = len(turns)
                 for turn_idx, turn in enumerate(turns):
@@ -798,6 +809,8 @@ class PodcastPipeline:
                         continue
 
                     try:
+                        if spk in failed_prepare_errors:
+                            raise failed_prepare_errors[spk]
                         req_speed = eff_speed if active_provider.supports_native_speed else 1.0
                         req = SynthesisRequest(
                             text=turn.text,

@@ -29,6 +29,7 @@ from podgen import (
 )
 from podgen.audio.io import load_audio
 from podgen.audio.loudness import measure_integrated_lufs
+from podgen.tts import derive_anchor_seed, derive_turn_seed
 
 
 def _make_7_turn_script(
@@ -738,10 +739,249 @@ def test_prepare_voice_runtime_error_caught_under_on_error_silence(tmp_path: Pat
         "Alex: First turn fails in prepare voice.\nBen: Second turn succeeds cleanly.\n",
         encoding="utf-8",
     )
-    res = PodcastPipeline(_PrepareFailProvider(fail_indices={0})).run(
+    provider = _PrepareFailProvider()
+    res = PodcastPipeline(provider).run(
         script,
         PipelineConfig(output_path=tmp_path / "prep.wav", on_error="silence", no_cache=True),
     )
     assert res.output_path.is_file()
     assert len(res.errors) == 1
     assert res.errors[0].speaker == "Alex"
+    assert res.errors[0].error_type == "RuntimeError"
+    assert [req.speaker for req in provider.synth_requests] == ["Ben"]
+
+
+def test_prepare_voice_failure_never_calls_synthesize_or_caches_under_skip_and_silence(
+    tmp_path: Path,
+) -> None:
+    class _LenientPrepareFailProvider(_ConfigurableTestDouble):
+        """Provider whose synthesize() succeeds even if voice_handle is None."""
+
+        def __init__(self, *, fail_speakers: set[str]) -> None:
+            super().__init__()
+            self._fail_speakers = fail_speakers
+            self.received_handles: list[VoiceHandle | None] = []
+
+        def prepare_voice(
+            self,
+            speaker: str,
+            profile: VoiceProfile,
+            *,
+            anchor_text: str | None = None,
+            anchor_language: str | None = None,
+            anchor_seed: int | None = None,
+            cached_prompt_path: Path | None = None,
+            cached_anchor_audio: tuple[np.ndarray[Any, np.dtype[np.float32]], int] | None = None,
+        ) -> VoiceHandle:
+            if speaker in self._fail_speakers:
+                raise TTSSynthesisError(f"Simulated prepare_voice failure for {speaker}")
+            return super().prepare_voice(
+                speaker,
+                profile,
+                anchor_text=anchor_text,
+                anchor_language=anchor_language,
+                anchor_seed=anchor_seed,
+                cached_prompt_path=cached_prompt_path,
+                cached_anchor_audio=cached_anchor_audio,
+            )
+
+        def synthesize(
+            self,
+            request: SynthesisRequest,
+            voice_handle: VoiceHandle | None = None,
+        ) -> SynthesizedAudio:
+            self.received_handles.append(voice_handle)
+            return super().synthesize(request, voice_handle)
+
+    script = tmp_path / "prep_policy.txt"
+    script.write_text(
+        "Alex: Turn zero by failing speaker.\n"
+        "Ben: Turn one by healthy speaker.\n"
+        "Alex: Turn two also by failing speaker.\n",
+        encoding="utf-8",
+    )
+
+    # 1. on_error="silence": never calls synthesize() for Alex, never caches fallback, records TurnError.
+    cache_dir = tmp_path / ".podgen_cache"
+    sil_provider = _LenientPrepareFailProvider(fail_speakers={"Alex"})
+    sil_res = PodcastPipeline(sil_provider).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "prep_silence.wav",
+            cache_dir=cache_dir,
+            on_error="silence",
+        ),
+    )
+    assert sil_res.output_path.is_file()
+    assert [req.speaker for req in sil_provider.synth_requests] == ["Ben"]
+    assert all(h is not None for h in sil_provider.received_handles)
+    assert [(err.turn_index, err.speaker, err.error_type) for err in sil_res.errors] == [
+        (0, "Alex", "TTSSynthesisError"),
+        (2, "Alex", "TTSSynthesisError"),
+    ]
+    assert sil_res.duration_s >= 4.5  # two 2.0s silence placeholders + 1.0s Ben audio
+    assert len(list((cache_dir / "turns").glob("*.wav"))) == 1
+
+    # Re-running with a healthy provider confirms failed Alex turns were NOT cached.
+    healthy_provider = _ConfigurableTestDouble()
+    rerun_res = PodcastPipeline(healthy_provider).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "prep_rerun.wav",
+            cache_dir=cache_dir,
+            on_error="fail",
+        ),
+    )
+    assert rerun_res.cache_hits == 1
+    assert rerun_res.cache_misses == 2
+    assert [req.speaker for req in healthy_provider.synth_requests] == ["Alex", "Alex"]
+
+    # 2. on_error="skip": never calls synthesize() for Alex, omits failing turns.
+    skip_provider = _LenientPrepareFailProvider(fail_speakers={"Alex"})
+    skip_res = PodcastPipeline(skip_provider).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "prep_skip.wav",
+            no_cache=True,
+            on_error="skip",
+        ),
+    )
+    assert skip_res.output_path.is_file()
+    assert [req.speaker for req in skip_provider.synth_requests] == ["Ben"]
+    assert [(err.turn_index, err.speaker) for err in skip_res.errors] == [
+        (0, "Alex"),
+        (2, "Alex"),
+    ]
+    assert skip_res.duration_s < 2.0
+
+    # 3. If every turn's speaker fails prepare_voice(), all-fail aborts under skip & silence.
+    all_fail_script = tmp_path / "all_prep_fail.txt"
+    all_fail_script.write_text(
+        "Alex: Turn zero fails prepare.\nAlex: Turn one also fails prepare.\n",
+        encoding="utf-8",
+    )
+    for policy in ("skip", "silence"):
+        all_fail_provider = _LenientPrepareFailProvider(fail_speakers={"Alex"})
+        with pytest.raises(TTSSynthesisError, match="All 2 dialogue turns failed"):
+            PodcastPipeline(all_fail_provider).run(
+                all_fail_script,
+                PipelineConfig(
+                    output_path=tmp_path / f"all_prep_{policy}.wav",
+                    no_cache=True,
+                    on_error=policy,
+                ),
+            )
+        assert len(all_fail_provider.synth_requests) == 0
+
+
+def test_voice_profile_seed_drives_anchor_and_turn_seeds_and_invalidates_both_caches(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / ".podgen_cache"
+    script = tmp_path / "speaker_seeds.txt"
+    script.write_text(
+        "Alex: Opening calibration sentence with enough words for Tier one anchor selection.\n"
+        "Ben: Second speaker calibration sentence with enough words for Tier one anchor selection.\n"
+        "Alex: Follow up turn from Alex.\n"
+        "Ben: Follow up turn from Ben.\n",
+        encoding="utf-8",
+    )
+
+    voices_v1 = {
+        "Alex": VoiceProfile(mode="design", preset="host_male", seed=101),
+        "Ben": VoiceProfile(mode="design", preset="cohost_female", seed=202),
+    }
+
+    # Run 1: PipelineConfig.seed is None, yet per-speaker VoiceProfile.seed derives both seeds.
+    p1 = FakeTTSProvider()
+    res1 = PodcastPipeline(p1).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "seed_v1.wav",
+            cache_dir=cache_dir,
+            seed=None,
+            voices=voices_v1,
+        ),
+    )
+    assert res1.cache_hits == 0
+    assert res1.cache_misses == 4
+    prep_by_spk_1 = {call["speaker"]: call for call in p1.prepare_voice_calls}
+    assert prep_by_spk_1["Alex"]["anchor_seed"] == derive_anchor_seed(101, "Alex")
+    assert prep_by_spk_1["Ben"]["anchor_seed"] == derive_anchor_seed(202, "Ben")
+
+    synth_by_spk_1 = {call["speaker"]: call for call in p1.synthesize_calls}
+    assert synth_by_spk_1["Alex"]["seed"] == derive_turn_seed(
+        101, "Alex", "Follow up turn from Alex.", 0
+    )
+    assert synth_by_spk_1["Ben"]["seed"] == derive_turn_seed(
+        202, "Ben", "Follow up turn from Ben.", 0
+    )
+
+    # Run 2: Identical configuration hits 100% cache at both levels.
+    p2 = FakeTTSProvider()
+    res2 = PodcastPipeline(p2).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "seed_v1_again.wav",
+            cache_dir=cache_dir,
+            seed=None,
+            voices=voices_v1,
+        ),
+    )
+    assert res2.cache_hits == 4
+    assert res2.cache_misses == 0
+    assert len(p2.prepare_voice_calls) == 0
+    assert len(p2.synthesize_calls) == 0
+
+    # Run 3: Changing only Alex's VoiceProfile.seed invalidates Alex's prompt & turn caches, not Ben's.
+    voices_v2 = {
+        "Alex": VoiceProfile(mode="design", preset="host_male", seed=999),
+        "Ben": VoiceProfile(mode="design", preset="cohost_female", seed=202),
+    }
+    p3 = FakeTTSProvider()
+    res3 = PodcastPipeline(p3).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "seed_v2.wav",
+            cache_dir=cache_dir,
+            seed=None,
+            voices=voices_v2,
+        ),
+    )
+    assert res3.cache_hits == 2
+    assert res3.cache_misses == 2
+    assert len(p3.prepare_voice_calls) == 1
+    assert p3.prepare_voice_calls[0]["speaker"] == "Alex"
+    assert p3.prepare_voice_calls[0]["cached_prompt_path"] is None
+    assert p3.prepare_voice_calls[0]["anchor_seed"] == derive_anchor_seed(999, "Alex")
+    assert len(p3.synthesize_calls) == 1
+    assert p3.synthesize_calls[0]["speaker"] == "Alex"
+    assert p3.synthesize_calls[0]["seed"] == derive_turn_seed(
+        999, "Alex", "Follow up turn from Alex.", 0
+    )
+
+    # Run 4: VoiceProfile.seed overrides PipelineConfig.seed while unset speakers inherit global seed.
+    voices_mixed = {
+        "Alex": VoiceProfile(mode="design", preset="host_male", seed=777),
+        "Ben": VoiceProfile(mode="design", preset="cohost_female", seed=None),
+    }
+    p4 = FakeTTSProvider()
+    PodcastPipeline(p4).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "seed_mixed.wav",
+            no_cache=True,
+            seed=555,
+            voices=voices_mixed,
+        ),
+    )
+    prep_by_spk_4 = {call["speaker"]: call for call in p4.prepare_voice_calls}
+    assert prep_by_spk_4["Alex"]["anchor_seed"] == derive_anchor_seed(777, "Alex")
+    assert prep_by_spk_4["Ben"]["anchor_seed"] == derive_anchor_seed(555, "Ben")
+    synth_by_spk_4 = {call["speaker"]: call for call in p4.synthesize_calls}
+    assert synth_by_spk_4["Alex"]["seed"] == derive_turn_seed(
+        777, "Alex", "Follow up turn from Alex.", 0
+    )
+    assert synth_by_spk_4["Ben"]["seed"] == derive_turn_seed(
+        555, "Ben", "Follow up turn from Ben.", 0
+    )
