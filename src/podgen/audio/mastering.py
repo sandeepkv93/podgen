@@ -535,9 +535,11 @@ def time_stretch(
             sample_rate=buf.sample_rate,
         )
 
-    ffmpeg_bin = shutil.which("ffmpeg") if prefer_ffmpeg else None
+    ffmpeg_bin = shutil.which("ffmpeg") if (prefer_ffmpeg and buf.duration_s >= 0.1) else None
     if ffmpeg_bin is not None:
-        return _time_stretch_ffmpeg(buf, spd, ffmpeg_bin, timeout_s=timeout)
+        stretched = _time_stretch_ffmpeg(buf, spd, ffmpeg_bin, timeout_s=timeout)
+        if stretched.num_frames > 0:
+            return stretched
     return _time_stretch_wsola(buf, spd)
 
 

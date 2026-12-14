@@ -338,3 +338,23 @@ def test_chunk_long_text_cjk_long_bracketed_prose_preserves_atomic_tags() -> Non
     assert "[B EY1 S]" in cjk_tokens
     assert "[ZHONG1]" in cjk_tokens
     assert "[" in cjk_tokens
+
+
+def test_tier3_rare_language_short_turn_repeats_to_anchor_bounds() -> None:
+    sel_sw = select_anchor_for_speaker(
+        [ScriptTurn(speaker="Amina", text="Habari.", line_no=1, language="sw")],
+        language="sw",
+        speaker="Amina",
+    )
+    assert sel_sw.tier == "tier3"
+    assert sel_sw.is_calibration is True
+    assert 10 <= count_words(sel_sw.text) <= 35
+
+    sel_yue = select_anchor_for_speaker(
+        [ScriptTurn(speaker="Ken", text="你好", line_no=1, language="yue")],
+        language="yue",
+        speaker="Ken",
+    )
+    assert sel_yue.tier == "tier3"
+    assert sel_yue.is_calibration is True
+    assert 18 <= count_cjk_chars(sel_yue.text) <= 65

@@ -317,10 +317,17 @@ class PodgenCache:
                 head = fh.read(128)
             starts_json = head.lstrip().startswith(b"{")
             is_fake = raw_meta.get("provider") == "fake"
-            if is_fake or starts_json:
+            if is_fake:
                 pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
                 if not isinstance(pt_data, dict) or pt_data.get("podgen_fake_voice_profile") != 1:
                     raise CacheError("Corrupt fake voice prompt JSON.")
+            elif starts_json:
+                try:
+                    pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise CacheError("Corrupt JSON voice prompt.") from exc
+                if isinstance(pt_data, dict) and "podgen_fake_voice_profile" in pt_data:
+                    raise CacheError("Fake voice profile JSON cached under non-fake provider.")
 
             return pt_path
         except (

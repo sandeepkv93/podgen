@@ -643,9 +643,18 @@ def select_anchor_for_speaker(
     if cleaned_snippets:
         joined = ". ".join(cleaned_snippets)
         use_cjk = is_cjk_text(joined)
-        too_short = (count_cjk_chars(joined) < 18) if use_cjk else (count_words(joined) < 10)
-        if too_short:
-            joined = f"{joined}. {joined}"
+        base = joined
+        if use_cjk:
+            if count_cjk_chars(base) > 0:
+                sep = (
+                    "" if base.endswith(("\u3002", "\uff01", "\uff1f", ".", "!", "?")) else "\u3002"
+                )
+                while count_cjk_chars(joined) < 18:
+                    joined = f"{joined}{sep}{base}"
+        elif count_words(base) > 0:
+            sep = " " if base.endswith((".", "!", "?", "\u3002", "\uff01", "\uff1f")) else ". "
+            while count_words(joined) < 10:
+                joined = f"{joined}{sep}{base}"
         if _exceeds_anchor_bounds(joined):
             chunks = chunk_long_text(joined, max_words=35, max_cjk_chars=65)
             joined = chunks[0] if chunks else joined

@@ -307,7 +307,7 @@ class OmniVoiceProvider:
     def sample_rate(self) -> int:
         if self._model is not None:
             sr = getattr(self._model, "sampling_rate", REF_AUDIO_SAMPLE_RATE)
-            if isinstance(sr, int) and sr > 0:
+            if isinstance(sr, int) and not isinstance(sr, bool) and sr > 0:
                 return sr
         return REF_AUDIO_SAMPLE_RATE
 

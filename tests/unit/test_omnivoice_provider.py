@@ -98,6 +98,10 @@ def test_mock_model_satisfies_protocol() -> None:
     model = _MockOmniVoiceModel()
     assert isinstance(model, OmniVoiceModelProtocol)
 
+    bool_sr_model = _MockOmniVoiceModel()
+    bool_sr_model.sampling_rate = True  # type: ignore[assignment]
+    assert OmniVoiceProvider(model=bool_sr_model).sample_rate == 24000
+
 
 def test_is_available_uses_find_spec_without_importing_torch(
     monkeypatch: pytest.MonkeyPatch,

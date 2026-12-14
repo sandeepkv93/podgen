@@ -677,6 +677,7 @@ class PodcastPipeline:
                         "voices", prep_idx - 1, total_prep, f"Preparing voice for '{spk}'..."
                     )
                     prof = resolved.voices[spk]
+                    eff_prof = replace(prof, denoise=resolved.resolve_turn_denoise(spk))
                     anchor_sel = speaker_anchors[spk]
                     anchor_seed = speaker_anchor_seeds[spk]
                     p_key = speaker_prompt_keys[spk]
@@ -694,7 +695,7 @@ class PodcastPipeline:
                             src_buf is not None
                             and abs(turn_eff_speeds[src_idx] - 1.0) <= 1e-6
                             and turn_eff_langs[src_idx] == anchor_sel.language
-                            and turn_eff_denoise[src_idx] == prof.denoise
+                            and turn_eff_denoise[src_idx] == eff_prof.denoise
                         ):
                             mono_anchor = src_buf.to_mono()
                             cached_anchor_tuple = (
@@ -705,16 +706,18 @@ class PodcastPipeline:
                     try:
                         handle = active_provider.prepare_voice(
                             spk,
-                            prof,
+                            eff_prof,
                             anchor_text=anchor_sel.text,
                             anchor_language=anchor_sel.language,
                             anchor_seed=anchor_seed,
                             cached_prompt_path=cached_pt,
                             cached_anchor_audio=cached_anchor_tuple,
                         )
-                    except TTSSynthesisError as exc:
+                    except (TTSSynthesisError, AudioProcessingError, RuntimeError) as exc:
                         if resolved.on_error == "fail":
-                            raise
+                            if isinstance(exc, (TTSSynthesisError, AudioProcessingError)):
+                                raise
+                            raise TTSSynthesisError(str(exc)) from exc
                         logger.warning(
                             "Voice preparation failed for speaker '%s' under on_error=%s: %s",
                             spk,
@@ -731,7 +734,7 @@ class PodcastPipeline:
                                 p_key,
                                 handle,
                                 active_provider,
-                                metadata={"speaker": spk, "mode": prof.mode},
+                                metadata={"speaker": spk, "mode": eff_prof.mode},
                             )
                         if save_voices_path is not None and spk not in saved_voice_profiles:
                             save_voices_path.mkdir(parents=True, exist_ok=True)
@@ -755,6 +758,7 @@ class PodcastPipeline:
                     cache_misses += 1
                     spk = turn.speaker
                     prof = resolved.voices[spk]
+                    eff_prof = replace(prof, denoise=resolved.resolve_turn_denoise(spk))
                     handle = voice_handles.get(spk)
                     anchor_sel = speaker_anchors[spk]
                     eff_speed = turn_eff_speeds[turn_idx]
@@ -771,7 +775,7 @@ class PodcastPipeline:
                         and anchor_sel.source_turn_index == turn_idx
                         and abs(eff_speed - 1.0) <= 1e-6
                         and eff_lang == anchor_sel.language
-                        and eff_denoise == prof.denoise
+                        and eff_denoise == eff_prof.denoise
                     ):
                         reused_anchor = _coerce_anchor_buffer(handle.anchor_audio)
 
@@ -798,7 +802,7 @@ class PodcastPipeline:
                         req = SynthesisRequest(
                             text=turn.text,
                             speaker=spk,
-                            profile=prof,
+                            profile=eff_prof,
                             language=eff_lang,
                             speed=req_speed,
                             seed=t_seed,
@@ -944,10 +948,18 @@ class PodcastPipeline:
                         else max(start_frame, min(total_frames, round(ch.end_s * sr)))
                     )
                     ch_buf = mix_result.buffer.slice_frames(start_frame, end_frame)
-                    if ch_buf.num_frames > 0:
-                        ch_buf = ch_buf.fade_in(0.005).fade_out(0.005)
                     slug = slugify_chapter_title(ch.title)
                     ch_path = exported_path.parent / f"{stem}_{ch.index:02d}_{slug}{ext}"
+                    if ch_buf.num_frames == 0:
+                        logger.warning(
+                            "Chapter %d (%r) has 0 frames; padding 10ms silence for valid export to '%s'.",
+                            ch.index,
+                            ch.title,
+                            ch_path.name,
+                        )
+                        ch_buf = AudioBuffer.silence(0.01, sr, mix_result.buffer.num_channels)
+                    else:
+                        ch_buf = ch_buf.fade_in(0.005).fade_out(0.005)
                     export_audio(
                         ch_buf,
                         ch_path,

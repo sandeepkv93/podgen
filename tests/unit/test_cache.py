@@ -252,3 +252,38 @@ def test_prompt_save_and_corrupt_entry_recovery(
     )
     with pytest.raises(CacheError):
         cache.save_prompt("unlocked", unlocked, provider)
+
+
+def test_get_prompt_path_allows_non_fake_json_prompt_and_rejects_fake_cross_load(
+    tmp_path: Path,
+) -> None:
+    import json as _json
+
+    class _JsonOmniDouble:
+        name = "omnivoice"
+
+        def save_voice_handle(self, handle: VoiceHandle, path: Path) -> None:
+            _ = handle
+            path.write_text(_json.dumps({"fake_omnivoice_prompt": "alex"}), encoding="utf-8")
+
+    cache = PodgenCache(tmp_path / ".podgen_cache")
+    handle = VoiceHandle(
+        speaker="Alex",
+        provider_name="omnivoice",
+        prompt_key="omni_json",
+        mode="design",
+        payload={"tag": "alex"},
+    )
+    pt_path = cache.save_prompt("omni_json", handle, _JsonOmniDouble())  # type: ignore[arg-type]
+    assert cache.get_prompt_path("omni_json") == pt_path
+
+    # Cross-loaded fake profile JSON under non-fake provider must still be rejected
+    pt_path.write_text(_json.dumps({"podgen_fake_voice_profile": 1}), encoding="utf-8")
+    assert cache.get_prompt_path("omni_json") is None
+    assert not pt_path.exists()
+
+    # Corrupt JSON under non-fake provider must be purged cleanly
+    pt_path = cache.save_prompt("omni_json", handle, _JsonOmniDouble())  # type: ignore[arg-type]
+    pt_path.write_text("{broken json", encoding="utf-8")
+    assert cache.get_prompt_path("omni_json") is None
+    assert not pt_path.exists()

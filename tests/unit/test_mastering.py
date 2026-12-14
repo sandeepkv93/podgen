@@ -211,3 +211,31 @@ class TestTimeStretch:
         expected_dur = src.duration_s / speed
         assert abs(stretched.duration_s - expected_dur) <= 0.10 * expected_dur
         assert abs(_dominant_freq(stretched) - 200.0) <= 0.05 * 200.0
+
+    @pytest.mark.parametrize("speed", [0.25, 4.0])
+    def test_sub_100ms_clip_never_returns_zero_frames_with_prefer_ffmpeg(
+        self, speed: float
+    ) -> None:
+        short = _sine_buf(duration_s=0.03, freq_hz=200.0, sample_rate=24000, amplitude=0.3)
+        stretched = time_stretch(short, speed, prefer_ffmpeg=True)
+        assert stretched.num_frames >= 1
+        assert stretched.duration_s > 0.0
+        assert np.all(np.isfinite(stretched.samples))
+
+    def test_zero_frame_ffmpeg_result_falls_back_to_wsola(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = _sine_buf(duration_s=0.2, freq_hz=200.0, sample_rate=24000, amplitude=0.3)
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+        )
+        monkeypatch.setattr(
+            "podgen.audio.mastering._time_stretch_ffmpeg",
+            lambda buf, spd, bin_path, timeout_s=120.0: AudioBuffer(
+                samples=np.zeros((0, buf.num_channels), dtype=np.float32),
+                sample_rate=buf.sample_rate,
+            ),
+        )
+        stretched = time_stretch(src, 2.0, prefer_ffmpeg=True)
+        assert stretched.num_frames > 0
+        assert abs(stretched.duration_s - 0.1) <= 0.02

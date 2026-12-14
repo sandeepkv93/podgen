@@ -623,3 +623,125 @@ def test_save_voices_dir_creates_directory_before_provider_save_handle(tmp_path:
     )
     assert (voices_dir / "Alex.pt").is_file()
     assert res.saved_voice_profiles["Alex"] == voices_dir / "Alex.pt"
+
+
+def test_no_denoise_propagates_to_prepare_voice_and_reuses_tier1_anchor(tmp_path: Path) -> None:
+    from podgen import OmniVoiceProvider
+
+    class _AnchorSpyModel:
+        sampling_rate = 24000
+        device = "cpu"
+
+        def __init__(self) -> None:
+            self.generate_calls: list[dict[str, Any]] = []
+            self.prompt_calls: int = 0
+
+        def supported_language_ids(self) -> set[str]:
+            return {"en"}
+
+        def supported_language_names(self) -> set[str]:
+            return {"english"}
+
+        def create_voice_clone_prompt(
+            self,
+            ref_audio: Any,
+            ref_text: str | None = None,
+            preprocess_prompt: bool = True,
+        ) -> Any:
+            _ = (ref_audio, ref_text, preprocess_prompt)
+            self.prompt_calls += 1
+            return {"prompt": "ok"}
+
+        def generate(self, text: str | list[str], **kwargs: Any) -> list[np.ndarray]:
+            self.generate_calls.append({"text": text, **kwargs})
+            t = np.arange(48000, dtype=np.float64) / 24000.0
+            return [(0.15 * np.sin(2.0 * np.pi * 180.0 * t)).astype(np.float32)]
+
+    script = tmp_path / "dn.txt"
+    script.write_text(
+        "Alex: This opening sentence has twelve clean words for Tier one anchor selection.\n",
+        encoding="utf-8",
+    )
+
+    model = _AnchorSpyModel()
+    res = PodcastPipeline(OmniVoiceProvider(model=model)).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "dn.wav", denoise=False, no_cache=True),
+    )
+    assert res.output_path.is_file()
+    assert model.prompt_calls == 1
+    assert len(model.generate_calls) == 1
+    assert model.generate_calls[0]["denoise"] is False
+
+
+def test_chapter_split_empty_chapters_padded_valid_flac_and_duration_parity(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    script = tmp_path / "empty_chapters.txt"
+    script.write_text(
+        "@chapter EmptyFirst\n"
+        "Alex: Fail this turn so chapter one is empty.\n"
+        "@chapter RealSecond\n"
+        "Ben: Second chapter succeeds with valid spoken audio.\n"
+        "@chapter TrailingEmpty\n",
+        encoding="utf-8",
+    )
+    out_flac = tmp_path / "ep.flac"
+    with caplog.at_level("WARNING", logger="podgen.pipeline"):
+        res = PodcastPipeline(_ConfigurableTestDouble(fail_indices={0})).run(
+            script,
+            PipelineConfig(
+                output_path=out_flac,
+                on_error="skip",
+                chapter_split=True,
+                no_cache=True,
+            ),
+        )
+    assert len(res.chapter_files) == len(res.chapters) == 3
+    for ch_path in res.chapter_files:
+        assert ch_path.is_file()
+        assert ch_path.stat().st_size > 0
+        loaded = load_audio(ch_path)
+        assert loaded.num_frames > 0
+    split_sum = sum(load_audio(p).duration_s for p in res.chapter_files)
+    assert abs(split_sum - res.duration_s) <= 0.15
+    assert "has 0 frames; padding 10ms silence" in caplog.text
+
+
+def test_prepare_voice_runtime_error_caught_under_on_error_silence(tmp_path: Path) -> None:
+    class _PrepareFailProvider(_ConfigurableTestDouble):
+        def prepare_voice(
+            self,
+            speaker: str,
+            profile: VoiceProfile,
+            *,
+            anchor_text: str | None = None,
+            anchor_language: str | None = None,
+            anchor_seed: int | None = None,
+            cached_prompt_path: Path | None = None,
+            cached_anchor_audio: tuple[np.ndarray[Any, np.dtype[np.float32]], int] | None = None,
+        ) -> VoiceHandle:
+            if speaker == "Alex":
+                raise RuntimeError("Simulated runtime error during anchor prep")
+            return super().prepare_voice(
+                speaker,
+                profile,
+                anchor_text=anchor_text,
+                anchor_language=anchor_language,
+                anchor_seed=anchor_seed,
+                cached_prompt_path=cached_prompt_path,
+                cached_anchor_audio=cached_anchor_audio,
+            )
+
+    script = tmp_path / "prep_err.txt"
+    script.write_text(
+        "Alex: First turn fails in prepare voice.\nBen: Second turn succeeds cleanly.\n",
+        encoding="utf-8",
+    )
+    res = PodcastPipeline(_PrepareFailProvider(fail_indices={0})).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "prep.wav", on_error="silence", no_cache=True),
+    )
+    assert res.output_path.is_file()
+    assert len(res.errors) == 1
+    assert res.errors[0].speaker == "Alex"

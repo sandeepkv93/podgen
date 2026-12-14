@@ -155,6 +155,24 @@ class TestExportAudioNoFFmpeg:
         with pytest.raises(AudioExportError):
             export_audio(buf, tmp_path / "episode.aac")
 
+    def test_soundfile_export_sanitizes_nul_and_crlf_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PATH", "")
+        buf = _sine_buf(duration_s=0.4, sample_rate=24000, channels=1)
+        out_flac = tmp_path / "sanitized.flac"
+        export_audio(
+            buf,
+            out_flac,
+            metadata=EpisodeMetadata(
+                title="Line1\r\nLine2\x00",
+                author="Host\x00Name",
+            ),
+        )
+        with sf.SoundFile(str(out_flac)) as sf_obj:
+            assert sf_obj.title == "Line1\nLine2"
+            assert sf_obj.artist == "HostName"
+
 
 class TestIso6392Language:
     @pytest.mark.parametrize(

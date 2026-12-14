@@ -494,16 +494,18 @@ def _export_via_soundfile(
                     ("date", metadata.date),
                 )
                 for attr, val in tag_pairs:
-                    if val:
-                        try:
-                            setattr(sf_obj, attr, val)
-                        except sf.LibsndfileError as exc:
-                            logger.debug(
-                                "Container %s ignored unsupported tag %r: %s",
-                                fmt,
-                                attr,
-                                exc,
-                            )
+                    if val is not None:
+                        cleaned = _clean_cli_metadata_value(val)
+                        if cleaned:
+                            try:
+                                setattr(sf_obj, attr, cleaned)
+                            except sf.LibsndfileError as exc:
+                                logger.debug(
+                                    "Container %s ignored unsupported tag %r: %s",
+                                    fmt,
+                                    attr,
+                                    exc,
+                                )
             sf_obj.write(buffer.samples)
         os.replace(tmp_out, out_path)
     except (sf.LibsndfileError, RuntimeError, OSError) as exc:
