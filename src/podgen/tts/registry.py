@@ -10,6 +10,7 @@ from podgen.exceptions import ConfigurationError
 from podgen.tts.base import TTSProvider
 from podgen.tts.fake import FakeTTSProvider
 from podgen.tts.omnivoice import OmniVoiceProvider
+from podgen.tts.openai_compat import OpenAICompatTTSProvider
 
 logger = logging.getLogger("podgen.tts.registry")
 
@@ -58,6 +59,8 @@ class ProviderRegistry:
 
         self.register("omnivoice", OmniVoiceProvider)
         self.register("fake", FakeTTSProvider)
+        self.register("openai", OpenAICompatTTSProvider)
+        self.register("openai_compat", OpenAICompatTTSProvider)
 
         if load_entry_points:
             self._discover_entry_points()

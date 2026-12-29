@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -14,19 +15,25 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+import soundfile as sf
+
 from podgen.audio import (
+    QC_PROFILES,
     SUPPORTED_EXPORT_FORMATS,
     AudioBuffer,
     MixConfig,
     SfxAudio,
     TimelineItem,
+    TurnAnomaly,
     TurnAudio,
+    evaluate_qc,
     export_audio,
+    inspect_turn_audio,
     load_audio,
     mix_podcast,
     time_stretch,
 )
-from podgen.cache import PodgenCache, compute_prompt_key, compute_turn_key
+from podgen.cache import CACHE_SCHEMA_VERSION, PodgenCache, compute_prompt_key, compute_turn_key
 from podgen.config import (
     PodgenSettings,
     ResolvedConfig,
@@ -47,6 +54,7 @@ from podgen.exceptions import (
 from podgen.models import (
     ChannelsOption,
     ChapterItem,
+    ExecutionPlan,
     OnErrorPolicy,
     ParsedScript,
     PauseItem,
@@ -56,28 +64,58 @@ from podgen.models import (
     SampleRateOption,
     ScriptTurn,
     SfxItem,
+    SpeakerPlan,
     SynthesisRequest,
     SynthesizedAudio,
     TurnError,
+    TurnPlan,
+    ValidationReport,
     VoiceHandle,
+    VoicePreset,
     VoiceProfile,
 )
-from podgen.parser import parse_script, validate_script
+from podgen.parser import (
+    BRACKET_SPAN_RE,
+    NONVERBAL_TAGS,
+    is_valid_cmu_bracket,
+    parse_script,
+    validate_script,
+)
+from podgen.transcripts import (
+    export_show_notes,
+    export_transcripts,
+    normalize_transcript_formats,
+)
 from podgen.tts import (
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL,
+    OPENAI_VOICE_PRESETS,
     VOICE_PRESETS,
     AnchorSelection,
+    OpenAICompatTTSProvider,
+    ProviderCapabilities,
     ProviderRegistry,
     TTSProvider,
     adapt_instruct_for_language,
+    count_cjk_chars,
+    count_words,
     derive_anchor_seed,
     derive_turn_seed,
+    get_provider_capabilities,
+    is_cjk_text,
     select_anchor_for_speaker,
+    strip_bracket_tags,
     validate_instruct,
 )
 
 logger = logging.getLogger("podgen.pipeline")
 
-_VOICE_VALIDATION_CODES: frozenset[str] = frozenset({"UNKNOWN_PRESET", "INVALID_INSTRUCT"})
+_VOICE_VALIDATION_CODES: frozenset[str] = frozenset(
+    {"UNKNOWN_PRESET", "INVALID_INSTRUCT", "UNSUPPORTED_VOICE_MODE"}
+)
+_OMNIVOICE_DEFAULT_MODEL = "k2-fsa/OmniVoice"
+_DEFAULT_SPEECH_SAMPLE_RATE = 24000
+_TEXT_PREVIEW_MAX_CHARS = 80
 
 
 @dataclass(frozen=True)
@@ -113,6 +151,12 @@ class PipelineConfig:
     asr_model: str | None = None
     asr_device: str | None = None
     voices_file: Path | str | None = None
+    transcript_formats: tuple[str, ...] | None = None
+    show_notes_path: Path | str | None = None
+    qc_retry_attempts: int = 0
+    qc_profile: str | None = None
+    qc_report_path: Path | str | None = None
+    qc_strict: bool = False
 
 
 def slugify_chapter_title(title: str) -> str:
@@ -130,7 +174,14 @@ def _merge_pipeline_configs(
     merged: dict[str, Any] = {}
     for field_name in base.__dataclass_fields__:
         val = getattr(override, field_name)
-        merged[field_name] = val if val is not None else getattr(base, field_name)
+        if field_name == "qc_retry_attempts":
+            base_val = getattr(base, field_name)
+            merged[field_name] = val if (isinstance(val, bool) or val != 0) else base_val
+        elif field_name == "qc_strict":
+            base_val = getattr(base, field_name)
+            merged[field_name] = val if (not isinstance(val, bool) or val) else base_val
+        else:
+            merged[field_name] = val if val is not None else getattr(base, field_name)
     return PipelineConfig(**merged)
 
 
@@ -180,7 +231,7 @@ def _config_to_overrides(cfg: PipelineConfig) -> dict[str, Any]:
     return out
 
 
-def _safe_speaker_filename(speaker: str, used_stems: set[str]) -> str:
+def _safe_speaker_filename(speaker: str, used_stems: set[str], *, ext: str = ".pt") -> str:
     base = re.sub(r"[^\w\-]+", "_", speaker, flags=re.UNICODE).strip("_") or "speaker"
     candidate = base
     suffix_idx = 2
@@ -188,7 +239,10 @@ def _safe_speaker_filename(speaker: str, used_stems: set[str]) -> str:
         candidate = f"{base}_{suffix_idx}"
         suffix_idx += 1
     used_stems.add(candidate)
-    return f"{candidate}.pt"
+    norm_ext = ext.strip() or ".pt"
+    if not norm_ext.startswith("."):
+        norm_ext = f".{norm_ext}"
+    return f"{candidate}{norm_ext}"
 
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
@@ -204,14 +258,40 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".tmp_{os.getpid()}_{uuid.uuid4().hex}_{path.name}"
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise AudioExportError(f"Failed to write file '{path}': {exc}") from exc
+    return path
+
+
+def _is_whisper_profile(profile: VoiceProfile, canonical_instruct: str | None) -> bool:
+    if profile.preset == "whisper_female":
+        return True
+    if profile.instruct and ("whisper" in profile.instruct.lower() or "耳语" in profile.instruct):
+        return True
+    return bool(
+        canonical_instruct
+        and ("whisper" in canonical_instruct.lower() or "耳语" in canonical_instruct)
+    )
+
+
 def _create_provider_from_registry(
     registry: ProviderRegistry,
     resolved: ResolvedConfig,
     cfg: PipelineConfig,
+    *,
+    explicit_model: bool = False,
 ) -> TTSProvider:
     provider_cls = registry.get(resolved.provider)
     candidate_kwargs: dict[str, Any] = {
-        "model_id": resolved.model,
         "device": resolved.device,
         "dtype": resolved.dtype,
         "asr_model": cfg.asr_model,
@@ -220,6 +300,13 @@ def _create_provider_from_registry(
         "guidance_scale": resolved.guidance_scale,
         "normalize_text": resolved.normalize_text,
     }
+    if (
+        resolved.provider in {"omnivoice", "fake"}
+        or explicit_model
+        or resolved.model != _OMNIVOICE_DEFAULT_MODEL
+    ):
+        candidate_kwargs["model_id"] = resolved.model
+
     try:
         sig = inspect.signature(provider_cls.__init__)
     except (TypeError, ValueError):
@@ -232,17 +319,64 @@ def _create_provider_from_registry(
     return registry.create(resolved.provider, **filtered)
 
 
-def _canonical_instruct_for_profile(profile: VoiceProfile) -> str | None:
+def _canonical_instruct_for_profile(
+    profile: VoiceProfile,
+    *,
+    provider_presets: Mapping[str, VoicePreset] = VOICE_PRESETS,
+    is_omnivoice_family: bool = True,
+) -> str | None:
     if profile.preset is not None:
-        if profile.preset not in VOICE_PRESETS:
+        if profile.preset not in provider_presets:
+            available = ", ".join(sorted(provider_presets)) if provider_presets else "(none)"
             raise VoiceValidationError(
-                f"Unknown voice preset {profile.preset!r}. "
-                f"Available presets: {', '.join(sorted(VOICE_PRESETS))}."
+                f"Unknown voice preset {profile.preset!r}. Available presets: {available}."
             )
-        return VOICE_PRESETS[profile.preset].instruct
+        return provider_presets[profile.preset].instruct
     if profile.instruct is not None:
-        return validate_instruct(profile.instruct)
+        return (
+            validate_instruct(profile.instruct) if is_omnivoice_family else profile.instruct.strip()
+        )
     return None
+
+
+def _sanitize_turn_text_for_provider(
+    text: str,
+    caps: ProviderCapabilities,
+    *,
+    provider_name: str,
+    speaker: str,
+    turn_index: int,
+) -> str:
+    if caps.supports_nonverbal_tags and caps.supports_phonemes:
+        return text
+    if not BRACKET_SPAN_RE.search(text):
+        return text
+
+    if not caps.supports_nonverbal_tags and not caps.supports_phonemes:
+        cleaned = strip_bracket_tags(text)
+    else:
+
+        def _replace_span(match: re.Match[str]) -> str:
+            span = match.group(0)
+            if span in NONVERBAL_TAGS:
+                return span if caps.supports_nonverbal_tags else " "
+            if is_valid_cmu_bracket(span):
+                return span if caps.supports_phonemes else " "
+            return " "
+
+        cleaned = " ".join(BRACKET_SPAN_RE.sub(_replace_span, text).split()).strip()
+
+    if cleaned != text:
+        logger.warning(
+            "Provider '%s' does not support inline bracket tags; stripped unsupported tags "
+            "for speaker '%s' (turn %d).",
+            provider_name,
+            speaker,
+            turn_index,
+        )
+        if cleaned:
+            return cleaned
+    return text
 
 
 def _require_and_load_asset(
@@ -262,6 +396,270 @@ def _require_and_load_asset(
         ) from exc
 
 
+@dataclass(frozen=True)
+class _AssetHeaderInfo:
+    """Lightweight audio header metadata probed without decoding full waveforms into RAM."""
+
+    sample_rate: int
+    channels: int
+    duration_s: float
+
+
+def _probe_asset_header(
+    path: Path,
+    *,
+    label: str,
+    line: int | None = None,
+    source_path: Path | None = None,
+) -> _AssetHeaderInfo | None:
+    """Validate asset existence and probe header geometry using ``soundfile.info()``."""
+    if not path.is_file():
+        raise ScriptParseError(f"Missing {label} audio file: {path}", line=line, path=source_path)
+    try:
+        info = sf.info(str(path))
+    except (sf.LibsndfileError, RuntimeError, OSError) as exc:
+        logger.debug(
+            "soundfile.info() could not probe %s '%s' (%s); falling back gracefully.",
+            label,
+            path,
+            exc,
+        )
+        try:
+            if path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        return _AssetHeaderInfo(sample_rate=44100, channels=1, duration_s=0.0)
+
+    if info.frames <= 0 or info.samplerate <= 0 or info.channels <= 0:
+        return None
+    return _AssetHeaderInfo(
+        sample_rate=int(info.samplerate),
+        channels=int(info.channels),
+        duration_s=float(info.frames) / float(info.samplerate),
+    )
+
+
+def _probe_cached_turn_duration(cache: PodgenCache, turn_key: str) -> float | None:
+    """Read-only probe of a cached turn WAV duration via ``soundfile.info()``."""
+    wav_path, meta_path = cache.turn_paths(turn_key)
+    if not wav_path.is_file() or not meta_path.is_file():
+        return None
+    try:
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_meta, dict) or raw_meta.get("schema_version") != CACHE_SCHEMA_VERSION:
+            return None
+        info = sf.info(str(wav_path))
+        if info.frames <= 0 or info.samplerate <= 0:
+            return None
+        return float(info.frames) / float(info.samplerate)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+        sf.LibsndfileError,
+        RuntimeError,
+    ):
+        return None
+
+
+def _probe_prompt_cached(cache: PodgenCache, prompt_key: str, *, ext: str = ".pt") -> bool:
+    """Read-only probe checking whether a valid cached prompt entry exists."""
+    if not prompt_key or prompt_key == "unlocked":
+        return False
+    pt_path, meta_path = cache.prompt_paths(prompt_key, ext=ext)
+    if not pt_path.is_file() or not meta_path.is_file():
+        return False
+    try:
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_meta, dict) or raw_meta.get("schema_version") != CACHE_SCHEMA_VERSION:
+            return False
+        if pt_path.stat().st_size <= 0:
+            return False
+        with pt_path.open("rb") as fh:
+            head = fh.read(128)
+        starts_json = head.lstrip().startswith(b"{")
+        is_fake = raw_meta.get("provider") == "fake"
+        if is_fake:
+            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+            if not isinstance(pt_data, dict) or pt_data.get("podgen_fake_voice_profile") != 1:
+                return False
+        elif starts_json:
+            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+            if isinstance(pt_data, dict) and "podgen_fake_voice_profile" in pt_data:
+                return False
+        return True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def _estimate_turn_duration_s(text: str, speed: float) -> float:
+    """Estimate spoken turn duration from CJK character or word count adjusted by speed."""
+    if is_cjk_text(text):
+        chars = max(1, count_cjk_chars(text))
+        base_s = chars / 4.0
+    else:
+        words = max(1, count_words(text))
+        base_s = words / 2.5
+    eff_speed = max(float(speed), 0.25)
+    return round(max(0.25, base_s / eff_speed), 3)
+
+
+def _truncate_preview(text: str, max_chars: int = _TEXT_PREVIEW_MAX_CHARS) -> str:
+    """Collapse whitespace and truncate dialogue text for compact plan previews."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return f"{collapsed[: max_chars - 3].rstrip()}..."
+
+
+def _static_provider_metadata(
+    provider_cls: type[TTSProvider],
+    resolved: ResolvedConfig,
+    *,
+    explicit_model: bool,
+) -> tuple[str, dict[str, VoicePreset], bool, str, str, int]:
+    """Inspect provider metadata from its class without instantiating any TTS model."""
+    provider_name = resolved.provider
+    is_omnivoice_family = provider_name in {"omnivoice", "fake"}
+    if is_omnivoice_family:
+        return (
+            provider_name,
+            dict(VOICE_PRESETS),
+            True,
+            "",
+            resolved.model,
+            _DEFAULT_SPEECH_SAMPLE_RATE,
+        )
+
+    if provider_cls is OpenAICompatTTSProvider or provider_name in {"openai", "openai_compat"}:
+        raw_base = os.environ.get("PODGEN_OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+        norm_base = raw_base.strip().rstrip("/") or DEFAULT_OPENAI_BASE_URL
+        if explicit_model or resolved.model != _OMNIVOICE_DEFAULT_MODEL:
+            model_id = resolved.model
+        else:
+            model_id = DEFAULT_OPENAI_MODEL
+        return (
+            "openai",
+            dict(OPENAI_VOICE_PRESETS),
+            False,
+            f"openai_compat:{norm_base}",
+            model_id,
+            _DEFAULT_SPEECH_SAMPLE_RATE,
+        )
+
+    presets: dict[str, VoicePreset] = {}
+    list_presets_attr = inspect.getattr_static(provider_cls, "list_presets", None)
+    if isinstance(list_presets_attr, (classmethod, staticmethod)):
+        try:
+            raw_presets = provider_cls.list_presets()  # type: ignore[call-arg]
+            if isinstance(raw_presets, Mapping):
+                presets = dict(raw_presets)
+        except Exception:
+            presets = {}
+
+    return (
+        provider_name,
+        presets,
+        False,
+        "",
+        resolved.model,
+        _DEFAULT_SPEECH_SAMPLE_RATE,
+    )
+
+
+def _estimate_plan_geometry(
+    resolved: ResolvedConfig,
+    asset_headers: list[_AssetHeaderInfo],
+    *,
+    default_speech_sr: int = _DEFAULT_SPEECH_SAMPLE_RATE,
+) -> tuple[int, int, float]:
+    """Estimate output ``(sample_rate, channels, target_lufs)`` from config and asset headers."""
+    if resolved.sample_rate == "auto":
+        if asset_headers:
+            max_asset_sr = max(header.sample_rate for header in asset_headers)
+            sample_rate = 48000 if max_asset_sr >= 48000 else 44100
+        else:
+            sample_rate = default_speech_sr
+    else:
+        sample_rate = int(resolved.sample_rate)
+
+    if resolved.channels == "auto":
+        channels = 2 if any(header.channels >= 2 for header in asset_headers) else 1
+    elif resolved.channels == "stereo":
+        channels = 2
+    else:
+        channels = 1
+
+    target_lufs = resolved.effective_target_lufs(channels)
+    return sample_rate, channels, target_lufs
+
+
+def _estimate_episode_duration_s(
+    parsed: ParsedScript,
+    turn_durations: list[float],
+    *,
+    pause_scale: float,
+    intro_header: _AssetHeaderInfo | None,
+    outro_header: _AssetHeaderInfo | None,
+    sfx_headers: Mapping[int, _AssetHeaderInfo],
+) -> float:
+    """Estimate total episode duration in seconds mirroring mixer pause and intro/outro rules."""
+    mix_defaults = MixConfig(pause_scale=pause_scale)
+    total_s = 0.0
+    prev_kind: Literal["none", "turn", "pause", "sfx_insert", "chapter"] = "none"
+    prev_speaker: str | None = None
+    first_content_seen = False
+    turn_idx = 0
+
+    for item_idx, item in enumerate(parsed.items):
+        if isinstance(item, ChapterItem):
+            if first_content_seen and prev_kind not in ("none", "chapter", "pause"):
+                total_s += mix_defaults.chapter_pause_s * mix_defaults.pause_scale
+            prev_kind = "chapter"
+        elif isinstance(item, PauseItem):
+            total_s += float(item.duration_s)
+            first_content_seen = True
+            prev_kind = "pause"
+        elif isinstance(item, ScriptTurn):
+            if prev_kind == "turn":
+                pause_dur = (
+                    mix_defaults.same_speaker_pause_s
+                    if item.speaker == prev_speaker
+                    else mix_defaults.speaker_pause_s
+                )
+                total_s += pause_dur * mix_defaults.pause_scale
+            elif prev_kind == "sfx_insert":
+                total_s += mix_defaults.sfx_gap_s * mix_defaults.pause_scale
+
+            total_s += turn_durations[turn_idx]
+            turn_idx += 1
+            first_content_seen = True
+            prev_kind = "turn"
+            prev_speaker = item.speaker
+        elif isinstance(item, SfxItem):
+            header = sfx_headers.get(item_idx)
+            if header is None:
+                continue
+            if item.mode == "insert":
+                if prev_kind == "turn":
+                    total_s += mix_defaults.sfx_gap_s * mix_defaults.pause_scale
+                total_s += header.duration_s
+                first_content_seen = True
+                prev_kind = "sfx_insert"
+
+    if intro_header is not None and intro_header.duration_s > 0.0:
+        intro_dur = min(intro_header.duration_s, mix_defaults.intro_max_s)
+        total_s += max(0.0, intro_dur - min(intro_dur, mix_defaults.intro_overlap_s))
+    if outro_header is not None and outro_header.duration_s > 0.0:
+        outro_dur = min(outro_header.duration_s, mix_defaults.outro_max_s)
+        total_s += max(0.0, outro_dur - min(outro_dur, mix_defaults.outro_overlap_s))
+
+    return round(total_s, 3)
+
+
 def _coerce_anchor_buffer(raw_anchor: Any) -> AudioBuffer | None:
     if raw_anchor is None:
         return None
@@ -270,6 +668,45 @@ def _coerce_anchor_buffer(raw_anchor: Any) -> AudioBuffer | None:
     if isinstance(raw_anchor, SynthesizedAudio):
         return AudioBuffer.from_synthesized(raw_anchor)
     return None
+
+
+@dataclass(frozen=True)
+class _PreparedExecution:
+    """Shared pre-synthesis state used identically by both ``plan()`` and ``run()``."""
+
+    merged_cfg: PipelineConfig
+    out_path: Path | None
+    validated_transcript_formats: tuple[str, ...]
+    show_notes_out_path: Path | None
+    validated_qc_profile: str | None
+    qc_report_out_path: Path | None
+    save_voices_path: Path | None
+    parsed: ParsedScript
+    overrides: dict[str, Any]
+    resolved: ResolvedConfig
+    report: ValidationReport
+    registry_instance: ProviderRegistry | None
+    active_provider: TTSProvider | None
+    owns_provider: bool
+    provider_name: str
+    model_id: str
+    asr_model_id: str | None
+    caps: ProviderCapabilities
+    provider_presets: dict[str, VoicePreset]
+    is_omnivoice_family: bool
+    provider_fingerprint: str
+    default_speech_sr: int
+    speaker_canonical_instruct: dict[str, str | None]
+    speaker_anchors: dict[str, AnchorSelection]
+    speaker_anchor_seeds: dict[str, int | None]
+    speaker_prompt_keys: dict[str, str]
+    turn_eff_speeds: list[float]
+    turn_eff_langs: list[str | None]
+    turn_eff_denoise: list[bool]
+    turn_synth_texts: list[str]
+    turn_occ_indices: list[int]
+    turn_seeds: list[int | None]
+    turn_keys: list[str]
 
 
 class PodcastPipeline:
@@ -318,7 +755,7 @@ class PodcastPipeline:
                 ProgressEvent(stage=stage, current=current, total=total, message=message)
             )
 
-    def run(
+    def _prepare_execution(
         self,
         script: Path | str | ParsedScript,
         config: PipelineConfig | None = None,
@@ -328,42 +765,116 @@ class PodcastPipeline:
         cli_voices: Mapping[str, VoiceProfile] | None = None,
         cast_voices: Mapping[str, VoiceProfile] | None = None,
         cli_base_dir: Path | None = None,
-    ) -> PipelineResult:
-        """Execute the complete podcast generation pipeline and return a :class:`PipelineResult`."""
+        require_output_path: bool,
+        allow_provider_create: bool,
+        emit_events: bool,
+    ) -> _PreparedExecution:
+        """Run shared parsing, config resolution, validation, anchor selection, and key hashing."""
         merged_cfg = _merge_pipeline_configs(self._default_config, config)
 
         raw_out = output_path if output_path is not None else merged_cfg.output_path
+        out_path: Path | None = None
         if raw_out is None:
-            raise ConfigurationError("Missing output_path for PodcastPipeline.run().")
-        out_path = (
-            resolve_relative_path(raw_out, cli_base_dir)
-            if cli_base_dir is not None
-            else Path(raw_out)
-        )
-        out_fmt = out_path.suffix.lstrip(".").lower()
-        if not out_fmt:
-            raise AudioExportError(
-                "Output path must include a file extension (.wav, .flac, .ogg, .mp3, .m4a, .opus)."
+            if require_output_path:
+                raise ConfigurationError("Missing output_path for PodcastPipeline.run().")
+        else:
+            out_path = (
+                resolve_relative_path(raw_out, cli_base_dir)
+                if cli_base_dir is not None
+                else Path(raw_out)
             )
-        if out_fmt not in SUPPORTED_EXPORT_FORMATS:
-            raise AudioExportError(
-                f"Unsupported export format '.{out_fmt}'; expected one of "
-                f"{sorted(SUPPORTED_EXPORT_FORMATS)}."
+            out_fmt = out_path.suffix.lstrip(".").lower()
+            if not out_fmt:
+                raise AudioExportError(
+                    "Output path must include a file extension (.wav, .flac, .ogg, .mp3, .m4a, .opus)."
+                )
+            if out_fmt not in SUPPORTED_EXPORT_FORMATS:
+                raise AudioExportError(
+                    f"Unsupported export format '.{out_fmt}'; expected one of "
+                    f"{sorted(SUPPORTED_EXPORT_FORMATS)}."
+                )
+
+        validated_transcript_formats: tuple[str, ...] = ()
+        if merged_cfg.transcript_formats is not None:
+            validated_transcript_formats = normalize_transcript_formats(
+                merged_cfg.transcript_formats
             )
 
-        self._emit("validate", 0, 1, "Parsing and validating script...")
+        show_notes_out_path: Path | None = None
+        if merged_cfg.show_notes_path is not None:
+            if (
+                not isinstance(merged_cfg.show_notes_path, (Path, str))
+                or not str(merged_cfg.show_notes_path).strip()
+            ):
+                raise ConfigurationError(
+                    "PipelineConfig 'show_notes_path' must be a non-empty Path or str."
+                )
+            show_notes_out_path = (
+                resolve_relative_path(merged_cfg.show_notes_path, cli_base_dir)
+                if cli_base_dir is not None
+                else Path(merged_cfg.show_notes_path)
+            )
+
+        if (
+            isinstance(merged_cfg.qc_retry_attempts, bool)
+            or not isinstance(merged_cfg.qc_retry_attempts, int)
+            or merged_cfg.qc_retry_attempts < 0
+        ):
+            raise ConfigurationError(
+                "PipelineConfig 'qc_retry_attempts' must be a non-negative integer, "
+                f"got {merged_cfg.qc_retry_attempts!r}."
+            )
+
+        validated_qc_profile: str | None = None
+        if merged_cfg.qc_profile is not None:
+            if not isinstance(merged_cfg.qc_profile, str) or not merged_cfg.qc_profile.strip():
+                raise ConfigurationError(
+                    "PipelineConfig 'qc_profile' must be a non-empty string or None."
+                )
+            norm_qc_profile = merged_cfg.qc_profile.strip().lower()
+            if norm_qc_profile not in QC_PROFILES:
+                available = ", ".join(sorted(QC_PROFILES))
+                raise ConfigurationError(
+                    f"Unknown QC profile {merged_cfg.qc_profile!r}. Available: {available}."
+                )
+            validated_qc_profile = norm_qc_profile
+
+        qc_report_out_path: Path | None = None
+        if merged_cfg.qc_report_path is not None:
+            if (
+                not isinstance(merged_cfg.qc_report_path, (Path, str))
+                or not str(merged_cfg.qc_report_path).strip()
+            ):
+                raise ConfigurationError(
+                    "PipelineConfig 'qc_report_path' must be a non-empty Path or str."
+                )
+            qc_report_out_path = (
+                resolve_relative_path(merged_cfg.qc_report_path, cli_base_dir)
+                if cli_base_dir is not None
+                else Path(merged_cfg.qc_report_path)
+            )
+
+        if not isinstance(merged_cfg.qc_strict, bool):
+            raise ConfigurationError(
+                f"PipelineConfig 'qc_strict' must be a bool, got {merged_cfg.qc_strict!r}."
+            )
+
+        if emit_events:
+            self._emit("validate", 0, 1, "Parsing and validating script...")
         if isinstance(script, ParsedScript):
             parsed = script
         elif isinstance(script, (str, Path)):
             parsed = parse_script(
                 script,
                 validate_assets=False,
-                known_presets=VOICE_PRESETS.keys(),
-                instruct_validator=validate_instruct,
+                known_presets=None,
+                instruct_validator=None,
+                defer_preset_validation=True,
             )
         else:
+            caller = "PodcastPipeline.run" if require_output_path else "PodcastPipeline.plan"
             raise ConfigurationError(
-                f"PodcastPipeline.run expected Path, str, or ParsedScript, got {type(script).__name__}."
+                f"{caller} expected Path, str, or ParsedScript, got {type(script).__name__}."
             )
 
         env_settings = self._settings if self._settings is not None else load_settings()
@@ -377,9 +888,10 @@ class PodcastPipeline:
             try:
                 effective_cast_voices = load_voices_file(
                     vf_path,
-                    known_presets=VOICE_PRESETS.keys(),
-                    instruct_validator=validate_instruct,
+                    known_presets=None,
+                    instruct_validator=None,
                     default_denoise=default_denoise,
+                    defer_preset_validation=True,
                 )
             except (UnicodeDecodeError, ValueError) as exc:
                 raise ConfigurationError(f"Failed to read voices file '{vf_path}': {exc}") from exc
@@ -390,9 +902,26 @@ class PodcastPipeline:
         if cli_voices is not None:
             combined_cli_voices.update(cli_voices)
 
+        explicit_speakers: set[str] = (
+            set(parsed.voices)
+            | (set(effective_cast_voices) if effective_cast_voices is not None else set())
+            | set(combined_cli_voices)
+        )
+
         overrides: dict[str, Any] = _config_to_overrides(merged_cfg)
         if explicit_overrides is not None:
             overrides.update(explicit_overrides)
+
+        raw_override_provider = overrides.get("provider")
+        target_provider_name = (
+            self._injected_provider.name
+            if self._injected_provider is not None
+            else (
+                raw_override_provider.strip().lower()
+                if isinstance(raw_override_provider, str) and raw_override_provider.strip()
+                else env_settings.provider
+            )
+        )
 
         resolved = resolve_config(
             overrides,
@@ -401,277 +930,678 @@ class PodcastPipeline:
             cli_voices=combined_cli_voices or None,
             cast_voices=effective_cast_voices,
             cli_base_dir=cli_base_dir,
-        )
-
-        effective_parsed = replace(
-            parsed,
-            metadata=replace(
-                parsed.metadata,
-                intro_music=resolved.intro_music,
-                outro_music=resolved.outro_music,
-                background_music=resolved.background_music,
+            auto_voice_mode=(
+                "builtin_presets" if target_provider_name in {"omnivoice", "fake"} else "auto"
             ),
         )
-        report = validate_script(
-            effective_parsed,
-            voices=resolved.voices,
-            check_assets=True,
-            known_presets=VOICE_PRESETS.keys(),
-            instruct_validator=validate_instruct,
-        )
-        for issue in report.issues:
-            loc = f"line {issue.line}" if issue.line is not None else "script"
-            if issue.severity == "warning":
-                logger.warning(
-                    "[%s] (%s, speaker=%r): %s", issue.code, loc, issue.speaker, issue.message
+
+        active_provider: TTSProvider | None = self._injected_provider
+        owns_provider = False
+        registry_instance: ProviderRegistry | None = None
+
+        try:
+            validate_profile_fn: Any = None
+            default_speech_sr = _DEFAULT_SPEECH_SAMPLE_RATE
+            known_presets_for_validation: Any = None
+
+            if active_provider is None:
+                registry_instance = (
+                    self._registry if self._registry is not None else ProviderRegistry()
                 )
-            elif issue.severity == "info":
-                logger.info(
-                    "[%s] (%s, speaker=%r): %s", issue.code, loc, issue.speaker, issue.message
+                provider_cls = registry_instance.get(resolved.provider)
+                if resolved.provider in {"omnivoice", "fake"} or not allow_provider_create:
+                    (
+                        provider_name,
+                        provider_presets,
+                        is_omnivoice_family,
+                        provider_fingerprint,
+                        static_model_id,
+                        default_speech_sr,
+                    ) = _static_provider_metadata(
+                        provider_cls,
+                        resolved,
+                        explicit_model="model" in overrides,
+                    )
+                    caps = get_provider_capabilities(provider_cls)
+                    known_presets_for_validation = (
+                        provider_presets.keys()
+                        if (is_omnivoice_family or provider_presets)
+                        else None
+                    )
+                else:
+                    active_provider = _create_provider_from_registry(
+                        registry_instance,
+                        resolved,
+                        merged_cfg,
+                        explicit_model="model" in overrides,
+                    )
+                    owns_provider = True
+                    static_model_id = resolved.model
+
+            if active_provider is not None:
+                provider_name = active_provider.name
+                caps = get_provider_capabilities(active_provider)
+                provider_presets = active_provider.list_presets()
+                is_omnivoice_family = provider_name in {"omnivoice", "fake"}
+                validate_profile_fn = getattr(active_provider, "validate_profile", None)
+                fp_fn = getattr(active_provider, "cache_fingerprint", None)
+                provider_fingerprint = str(fp_fn()) if callable(fp_fn) else ""
+                default_speech_sr = int(active_provider.sample_rate)
+                known_presets_for_validation = provider_presets.keys()
+                static_model_id = str(
+                    getattr(
+                        active_provider,
+                        "_model_id",
+                        getattr(active_provider, "model_id", resolved.model),
+                    )
                 )
 
-        if not report.valid:
-            first_err = report.errors[0]
-            if first_err.code in _VOICE_VALIDATION_CODES or any(
-                "voice" in err.message.lower() or "reference audio" in err.message.lower()
-                for err in report.errors
+            # If an unmapped speaker got mode="auto" but this provider does not support "auto",
+            # fall back to cycling the provider's own presets when "design" is supported.
+            if (
+                "auto" not in caps.supported_modes
+                and "design" in caps.supported_modes
+                and provider_presets
             ):
-                raise VoiceValidationError(first_err.message)
-            raise ScriptParseError(
-                first_err.message,
-                line=first_err.line,
-                path=parsed.source_path,
+                preset_cycle = sorted(provider_presets)
+                remapped_voices = dict(resolved.voices)
+                for idx, spk in enumerate(parsed.speakers):
+                    if spk not in explicit_speakers and remapped_voices.get(spk) is not None:
+                        remapped_voices[spk] = VoiceProfile(
+                            mode="design",
+                            preset=preset_cycle[idx % len(preset_cycle)],
+                            denoise=resolved.default_denoise,
+                        )
+                resolved = replace(resolved, voices=remapped_voices)
+
+            effective_parsed = replace(
+                parsed,
+                metadata=replace(
+                    parsed.metadata,
+                    intro_music=resolved.intro_music,
+                    outro_music=resolved.outro_music,
+                    background_music=resolved.background_music,
+                ),
+            )
+            effective_instruct_validator = validate_instruct if is_omnivoice_family else None
+            report = validate_script(
+                effective_parsed,
+                voices=resolved.voices,
+                check_assets=True,
+                known_presets=known_presets_for_validation,
+                instruct_validator=effective_instruct_validator,
+                supported_modes=caps.supported_modes,
+            )
+            for issue in report.issues:
+                loc = f"line {issue.line}" if issue.line is not None else "script"
+                if issue.severity == "warning":
+                    logger.warning(
+                        "[%s] (%s, speaker=%r): %s", issue.code, loc, issue.speaker, issue.message
+                    )
+                elif issue.severity == "info":
+                    logger.info(
+                        "[%s] (%s, speaker=%r): %s", issue.code, loc, issue.speaker, issue.message
+                    )
+
+            if not report.valid:
+                first_err = report.errors[0]
+                if first_err.code in _VOICE_VALIDATION_CODES or (
+                    first_err.code == "MISSING_ASSET" and first_err.speaker is not None
+                ):
+                    raise VoiceValidationError(first_err.message)
+                raise ScriptParseError(
+                    first_err.message,
+                    line=first_err.line,
+                    path=parsed.source_path,
+                )
+
+            validated_voices: dict[str, VoiceProfile] = {}
+            for spk, prof in resolved.voices.items():
+                v_prof = validate_voice_profile(
+                    prof,
+                    known_presets=known_presets_for_validation,
+                    instruct_validator=effective_instruct_validator,
+                    check_files=True,
+                    supported_modes=caps.supported_modes,
+                )
+                if callable(validate_profile_fn):
+                    maybe_prof = validate_profile_fn(v_prof)
+                    if isinstance(maybe_prof, VoiceProfile):
+                        v_prof = maybe_prof
+                validated_voices[spk] = v_prof
+            resolved = replace(resolved, voices=validated_voices)
+
+            save_voices_path = (
+                resolve_relative_path(merged_cfg.save_voices_dir, cli_base_dir)
+                if merged_cfg.save_voices_dir is not None and cli_base_dir is not None
+                else (
+                    Path(merged_cfg.save_voices_dir)
+                    if merged_cfg.save_voices_dir is not None
+                    else None
+                )
+            )
+            if save_voices_path is not None and not caps.supports_voice_profiles:
+                raise ConfigurationError(
+                    f"Provider '{provider_name}' does not support saving voice profiles "
+                    "(--save-voices-dir / save_voices_dir)."
+                )
+
+            turns = parsed.turns
+            speakers = parsed.speakers
+            model_id = static_model_id
+            asr_model_id = (
+                getattr(active_provider, "_asr_model", merged_cfg.asr_model)
+                if active_provider is not None
+                else merged_cfg.asr_model
             )
 
-        validated_voices: dict[str, VoiceProfile] = {}
-        for spk, prof in resolved.voices.items():
-            validated_voices[spk] = validate_voice_profile(
-                prof,
-                known_presets=VOICE_PRESETS.keys(),
-                instruct_validator=validate_instruct,
-                check_files=True,
-            )
-        resolved = replace(resolved, voices=validated_voices)
+            # Precompute speaker anchors, seeds, and prompt keys.
+            speaker_canonical_instruct: dict[str, str | None] = {}
+            speaker_anchors: dict[str, AnchorSelection] = {}
+            speaker_anchor_seeds: dict[str, int | None] = {}
+            speaker_prompt_keys: dict[str, str] = {}
 
-        intro_buf = (
-            _require_and_load_asset(
+            for spk_idx, spk in enumerate(speakers):
+                prof = resolved.voices[spk]
+                if prof.preset is not None and not is_omnivoice_family and not provider_presets:
+                    canonical: str | None = prof.preset
+                else:
+                    canonical = _canonical_instruct_for_profile(
+                        prof,
+                        provider_presets=provider_presets,
+                        is_omnivoice_family=is_omnivoice_family,
+                    )
+                speaker_canonical_instruct[spk] = canonical
+
+                default_spk_lang = prof.language if prof.language is not None else resolved.language
+                anchor_sel = select_anchor_for_speaker(turns, default_spk_lang, speaker=spk)
+                speaker_anchors[spk] = anchor_sel
+
+                eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
+                anchor_seed = (
+                    derive_anchor_seed(eff_speaker_seed, spk)
+                    if eff_speaker_seed is not None
+                    else None
+                )
+                speaker_anchor_seeds[spk] = anchor_seed
+
+                prompt_fp = provider_fingerprint
+                if prof.mode == "auto" and not caps.supports_voice_profiles:
+                    prompt_fp = (
+                        f"{provider_fingerprint}#auto_idx={spk_idx}"
+                        if provider_fingerprint
+                        else f"auto_idx={spk_idx}"
+                    )
+
+                speaker_prompt_keys[spk] = compute_prompt_key(
+                    provider_name=provider_name,
+                    model_id=model_id,
+                    mode=prof.mode,
+                    lock_voice=prof.lock_voice,
+                    canonical_instruct=canonical,
+                    anchor_text=anchor_sel.text,
+                    anchor_language=anchor_sel.language,
+                    anchor_seed=anchor_seed,
+                    num_step=resolved.num_step,
+                    guidance_scale=resolved.guidance_scale,
+                    normalize_text=resolved.normalize_text,
+                    ref_audio=prof.ref_audio,
+                    ref_text=prof.ref_text,
+                    asr_model_id=asr_model_id,
+                    profile_path=prof.profile_path,
+                    voice_id=prof.voice_id,
+                    provider_options=prof.provider_options,
+                    provider_fingerprint=prompt_fp,
+                )
+
+            # Precompute per-turn effective parameters, sanitized text, seeds, and turn cache keys.
+            seen_turn_counts: dict[tuple[str, str], int] = {}
+            turn_eff_speeds: list[float] = []
+            turn_eff_langs: list[str | None] = []
+            turn_eff_denoise: list[bool] = []
+            turn_synth_texts: list[str] = []
+            turn_occ_indices: list[int] = []
+            turn_seeds: list[int | None] = []
+            turn_keys: list[str] = []
+
+            for turn_idx, turn in enumerate(turns):
+                prof = resolved.voices[turn.speaker]
+                occ_key = (turn.speaker, turn.text)
+                occ_idx = seen_turn_counts.get(occ_key, 0)
+                seen_turn_counts[occ_key] = occ_idx + 1
+
+                eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
+                t_seed = (
+                    derive_turn_seed(eff_speaker_seed, turn.speaker, turn.text, occ_idx)
+                    if eff_speaker_seed is not None
+                    else None
+                )
+                eff_speed = resolved.resolve_turn_speed(turn)
+                eff_lang = resolved.resolve_turn_language(turn)
+                eff_denoise = resolved.resolve_turn_denoise(turn.speaker)
+                synth_text = _sanitize_turn_text_for_provider(
+                    turn.text,
+                    caps,
+                    provider_name=provider_name,
+                    speaker=turn.speaker,
+                    turn_index=turn_idx,
+                )
+                canonical = speaker_canonical_instruct[turn.speaker]
+                if prof.mode in ("auto", "profile", "voice"):
+                    eff_instruct: str | None = None
+                elif is_omnivoice_family:
+                    eff_instruct = adapt_instruct_for_language(canonical, eff_lang)
+                else:
+                    eff_instruct = canonical
+
+                t_key = compute_turn_key(
+                    provider_name=provider_name,
+                    model_id=model_id,
+                    prompt_key=speaker_prompt_keys[turn.speaker],
+                    turn_text=synth_text,
+                    effective_instruct=eff_instruct,
+                    effective_language=eff_lang,
+                    effective_speed=eff_speed,
+                    turn_seed=t_seed,
+                    denoise=eff_denoise,
+                    num_step=resolved.num_step,
+                    guidance_scale=resolved.guidance_scale,
+                    normalize_text=resolved.normalize_text,
+                    provider_fingerprint=provider_fingerprint,
+                )
+
+                turn_eff_speeds.append(eff_speed)
+                turn_eff_langs.append(eff_lang)
+                turn_eff_denoise.append(eff_denoise)
+                turn_synth_texts.append(synth_text)
+                turn_occ_indices.append(occ_idx)
+                turn_seeds.append(t_seed)
+                turn_keys.append(t_key)
+
+            return _PreparedExecution(
+                merged_cfg=merged_cfg,
+                out_path=out_path,
+                validated_transcript_formats=validated_transcript_formats,
+                show_notes_out_path=show_notes_out_path,
+                validated_qc_profile=validated_qc_profile,
+                qc_report_out_path=qc_report_out_path,
+                save_voices_path=save_voices_path,
+                parsed=parsed,
+                overrides=overrides,
+                resolved=resolved,
+                report=report,
+                registry_instance=registry_instance,
+                active_provider=active_provider,
+                owns_provider=owns_provider,
+                provider_name=provider_name,
+                model_id=model_id,
+                asr_model_id=asr_model_id,
+                caps=caps,
+                provider_presets=provider_presets,
+                is_omnivoice_family=is_omnivoice_family,
+                provider_fingerprint=provider_fingerprint,
+                default_speech_sr=default_speech_sr,
+                speaker_canonical_instruct=speaker_canonical_instruct,
+                speaker_anchors=speaker_anchors,
+                speaker_anchor_seeds=speaker_anchor_seeds,
+                speaker_prompt_keys=speaker_prompt_keys,
+                turn_eff_speeds=turn_eff_speeds,
+                turn_eff_langs=turn_eff_langs,
+                turn_eff_denoise=turn_eff_denoise,
+                turn_synth_texts=turn_synth_texts,
+                turn_occ_indices=turn_occ_indices,
+                turn_seeds=turn_seeds,
+                turn_keys=turn_keys,
+            )
+        except Exception:
+            if owns_provider and active_provider is not None:
+                active_provider.close()
+            raise
+
+    def plan(
+        self,
+        script: Path | str | ParsedScript,
+        config: PipelineConfig | None = None,
+        *,
+        output_path: Path | str | None = None,
+        explicit_overrides: Mapping[str, Any] | None = None,
+        cli_voices: Mapping[str, VoiceProfile] | None = None,
+        cast_voices: Mapping[str, VoiceProfile] | None = None,
+        cli_base_dir: Path | None = None,
+    ) -> ExecutionPlan:
+        """Build a zero-model-load :class:`ExecutionPlan` without instantiating any TTS provider."""
+        prep = self._prepare_execution(
+            script,
+            config,
+            output_path=output_path,
+            explicit_overrides=explicit_overrides,
+            cli_voices=cli_voices,
+            cast_voices=cast_voices,
+            cli_base_dir=cli_base_dir,
+            require_output_path=False,
+            allow_provider_create=False,
+            emit_events=False,
+        )
+        parsed = prep.parsed
+        resolved = prep.resolved
+        caps = prep.caps
+
+        # Probe asset existence and header geometry without decoding full waveforms into RAM.
+        asset_headers: list[_AssetHeaderInfo] = []
+        intro_header: _AssetHeaderInfo | None = None
+        if resolved.intro_music is not None:
+            intro_header = _probe_asset_header(
                 resolved.intro_music, label="intro_music", source_path=parsed.source_path
             )
-            if resolved.intro_music is not None
-            else None
-        )
-        outro_buf = (
-            _require_and_load_asset(
+            if intro_header is not None:
+                asset_headers.append(intro_header)
+
+        outro_header: _AssetHeaderInfo | None = None
+        if resolved.outro_music is not None:
+            outro_header = _probe_asset_header(
                 resolved.outro_music, label="outro_music", source_path=parsed.source_path
             )
-            if resolved.outro_music is not None
-            else None
-        )
-        bg_buf = (
-            _require_and_load_asset(
+            if outro_header is not None:
+                asset_headers.append(outro_header)
+
+        if resolved.background_music is not None:
+            bg_header = _probe_asset_header(
                 resolved.background_music, label="background_music", source_path=parsed.source_path
             )
-            if resolved.background_music is not None
-            else None
-        )
+            if bg_header is not None:
+                asset_headers.append(bg_header)
 
-        loaded_sfx: dict[int, SfxAudio] = {}
+        sfx_headers: dict[int, _AssetHeaderInfo] = {}
         for item_idx, item in enumerate(parsed.items):
             if isinstance(item, SfxItem):
-                sfx_buf = _require_and_load_asset(
+                sfx_header = _probe_asset_header(
                     item.path,
                     label="@sfx",
                     line=item.line_no if item.line_no > 0 else None,
                     source_path=parsed.source_path,
                 )
-                loaded_sfx[item_idx] = SfxAudio(
-                    buffer=sfx_buf,
-                    gain_db=item.gain_db,
-                    mode=item.mode,
-                )
+                if sfx_header is not None:
+                    sfx_headers[item_idx] = sfx_header
+                    asset_headers.append(sfx_header)
 
-        self._emit("validate", 1, 1, "Script and assets validated.")
+        sample_rate, channels, target_lufs = _estimate_plan_geometry(
+            resolved,
+            asset_headers,
+            default_speech_sr=prep.default_speech_sr,
+        )
 
-        turns = parsed.turns
-        speakers = parsed.speakers
         cache = PodgenCache(resolved.cache_dir)
+        prompt_ext = caps.prompt_extension
 
-        provider_name = (
-            self._injected_provider.name
-            if self._injected_provider is not None
-            else resolved.provider
-        )
-        model_id = (
-            str(getattr(self._injected_provider, "_model_id", resolved.model))
-            if self._injected_provider is not None
-            else resolved.model
-        )
-        asr_model_id = (
-            getattr(self._injected_provider, "_asr_model", merged_cfg.asr_model)
-            if self._injected_provider is not None
-            else merged_cfg.asr_model
-        )
-
-        # Precompute speaker anchors, seeds, and prompt keys.
-        speaker_canonical_instruct: dict[str, str | None] = {}
-        speaker_anchors: dict[str, AnchorSelection] = {}
-        speaker_anchor_seeds: dict[str, int | None] = {}
-        speaker_prompt_keys: dict[str, str] = {}
-
-        for spk in speakers:
+        speaker_plans: list[SpeakerPlan] = []
+        for spk in parsed.speakers:
             prof = resolved.voices[spk]
-            canonical = _canonical_instruct_for_profile(prof)
-            speaker_canonical_instruct[spk] = canonical
-
-            default_spk_lang = prof.language if prof.language is not None else resolved.language
-            anchor_sel = select_anchor_for_speaker(turns, default_spk_lang, speaker=spk)
-            speaker_anchors[spk] = anchor_sel
-
-            eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
-            anchor_seed = (
-                derive_anchor_seed(eff_speaker_seed, spk) if eff_speaker_seed is not None else None
+            p_key = prep.speaker_prompt_keys[spk]
+            prompt_cached = (
+                _probe_prompt_cached(cache, p_key, ext=prompt_ext)
+                if (caps.supports_voice_profiles and resolved.use_cache and p_key != "unlocked")
+                else False
             )
-            speaker_anchor_seeds[spk] = anchor_seed
-
-            speaker_prompt_keys[spk] = compute_prompt_key(
-                provider_name=provider_name,
-                model_id=model_id,
-                mode=prof.mode,
-                lock_voice=prof.lock_voice,
-                canonical_instruct=canonical,
-                anchor_text=anchor_sel.text,
-                anchor_language=anchor_sel.language,
-                anchor_seed=anchor_seed,
-                num_step=resolved.num_step,
-                guidance_scale=resolved.guidance_scale,
-                normalize_text=resolved.normalize_text,
-                ref_audio=prof.ref_audio,
-                ref_text=prof.ref_text,
-                asr_model_id=asr_model_id,
-                profile_path=prof.profile_path,
+            uses_text_anchor = (
+                caps.supports_voice_profiles and prof.mode in ("design", "auto") and prof.lock_voice
+            )
+            anchor_sel = prep.speaker_anchors[spk]
+            speaker_plans.append(
+                SpeakerPlan(
+                    speaker=spk,
+                    mode=prof.mode,
+                    preset=prof.preset,
+                    voice_id=prof.voice_id,
+                    lock_voice=prof.lock_voice,
+                    prompt_key=p_key,
+                    prompt_cached=prompt_cached,
+                    anchor_tier=anchor_sel.tier if uses_text_anchor else None,
+                    anchor_turn_index=anchor_sel.source_turn_index if uses_text_anchor else None,
+                )
             )
 
-        # Precompute per-turn effective parameters, content-stable seeds, and turn cache keys.
-        seen_turn_counts: dict[tuple[str, str], int] = {}
-        turn_eff_speeds: list[float] = []
-        turn_eff_langs: list[str | None] = []
-        turn_eff_denoise: list[bool] = []
-        turn_seeds: list[int | None] = []
-        turn_keys: list[str] = []
-
-        for turn in turns:
-            prof = resolved.voices[turn.speaker]
-            occ_key = (turn.speaker, turn.text)
-            occ_idx = seen_turn_counts.get(occ_key, 0)
-            seen_turn_counts[occ_key] = occ_idx + 1
-
-            eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
-            t_seed = (
-                derive_turn_seed(eff_speaker_seed, turn.speaker, turn.text, occ_idx)
-                if eff_speaker_seed is not None
-                else None
-            )
-            eff_speed = resolved.resolve_turn_speed(turn)
-            eff_lang = resolved.resolve_turn_language(turn)
-            eff_denoise = resolved.resolve_turn_denoise(turn.speaker)
-            canonical = speaker_canonical_instruct[turn.speaker]
-            eff_instruct = (
-                None
-                if prof.mode in ("auto", "profile")
-                else adapt_instruct_for_language(canonical, eff_lang)
-            )
-            t_key = compute_turn_key(
-                provider_name=provider_name,
-                model_id=model_id,
-                prompt_key=speaker_prompt_keys[turn.speaker],
-                turn_text=turn.text,
-                effective_instruct=eff_instruct,
-                effective_language=eff_lang,
-                effective_speed=eff_speed,
-                turn_seed=t_seed,
-                denoise=eff_denoise,
-                num_step=resolved.num_step,
-                guidance_scale=resolved.guidance_scale,
-                normalize_text=resolved.normalize_text,
-            )
-
-            turn_eff_speeds.append(eff_speed)
-            turn_eff_langs.append(eff_lang)
-            turn_eff_denoise.append(eff_denoise)
-            turn_seeds.append(t_seed)
-            turn_keys.append(t_key)
-
-        # Step 1: Probe turn cache BEFORE touching TTS providers or model weights.
-        cached_turn_buffers: list[AudioBuffer | None] = [None] * len(turns)
+        turn_plans: list[TurnPlan] = []
+        turn_durations: list[float] = []
         cache_hits = 0
         cache_misses = 0
 
-        if resolved.use_cache:
-            for idx, t_key in enumerate(turn_keys):
-                cached_buf = cache.get_turn(t_key)
-                if cached_buf is not None:
-                    cached_turn_buffers[idx] = cached_buf
-                    cache_hits += 1
-
-        speakers_with_misses: set[str] = {
-            turns[idx].speaker for idx in range(len(turns)) if cached_turn_buffers[idx] is None
-        }
-
-        save_voices_path = (
-            resolve_relative_path(merged_cfg.save_voices_dir, cli_base_dir)
-            if merged_cfg.save_voices_dir is not None and cli_base_dir is not None
-            else (
-                Path(merged_cfg.save_voices_dir) if merged_cfg.save_voices_dir is not None else None
+        for turn_idx, turn in enumerate(parsed.turns):
+            t_key = prep.turn_keys[turn_idx]
+            cached_dur = _probe_cached_turn_duration(cache, t_key) if resolved.use_cache else None
+            is_cached = cached_dur is not None
+            if is_cached:
+                cache_hits += 1
+                assert cached_dur is not None
+                est_dur = round(cached_dur, 3)
+            else:
+                cache_misses += 1
+                est_dur = _estimate_turn_duration_s(
+                    prep.turn_synth_texts[turn_idx],
+                    prep.turn_eff_speeds[turn_idx],
+                )
+            turn_durations.append(est_dur)
+            turn_plans.append(
+                TurnPlan(
+                    turn_index=turn_idx,
+                    line_no=turn.line_no,
+                    speaker=turn.speaker,
+                    text_preview=_truncate_preview(turn.text),
+                    language=prep.turn_eff_langs[turn_idx],
+                    speed=prep.turn_eff_speeds[turn_idx],
+                    turn_key=t_key,
+                    cached=is_cached,
+                    estimated_duration_s=est_dur,
+                )
             )
-        )
-        saved_voice_profiles: dict[str, Path] = {}
-        used_voice_stems: set[str] = set()
-        speaker_export_filenames: dict[str, str] = {
-            spk: _safe_speaker_filename(spk, used_voice_stems) for spk in speakers
-        }
 
-        # Check which speakers actually need prepare_voice() vs can be satisfied purely from cache.
-        speakers_needing_prepare: list[str] = []
-        cached_prompt_paths: dict[str, Path | None] = {}
-        for spk in speakers:
-            p_key = speaker_prompt_keys[spk]
-            cached_pt = (
-                cache.get_prompt_path(p_key)
-                if (resolved.use_cache and p_key != "unlocked")
+        estimated_total_s = _estimate_episode_duration_s(
+            parsed,
+            turn_durations,
+            pause_scale=resolved.pause_scale,
+            intro_header=intro_header,
+            outro_header=outro_header,
+            sfx_headers=sfx_headers,
+        )
+
+        return ExecutionPlan(
+            provider=prep.provider_name,
+            model=prep.model_id,
+            device=resolved.device,
+            dtype=resolved.dtype,
+            output_path=prep.out_path,
+            sample_rate=sample_rate,
+            channels=channels,
+            target_lufs=target_lufs,
+            use_cache=resolved.use_cache,
+            cache_dir=resolved.cache_dir,
+            speakers=tuple(speaker_plans),
+            turns=tuple(turn_plans),
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+            estimated_duration_s=estimated_total_s,
+            chapter_count=len(parsed.chapters),
+            transcript_formats=prep.validated_transcript_formats,
+            warnings=prep.report.warnings,
+        )
+
+    def run(
+        self,
+        script: Path | str | ParsedScript,
+        config: PipelineConfig | None = None,
+        *,
+        output_path: Path | str | None = None,
+        explicit_overrides: Mapping[str, Any] | None = None,
+        cli_voices: Mapping[str, VoiceProfile] | None = None,
+        cast_voices: Mapping[str, VoiceProfile] | None = None,
+        cli_base_dir: Path | None = None,
+    ) -> PipelineResult:
+        """Execute the complete podcast generation pipeline and return a :class:`PipelineResult`."""
+        prep = self._prepare_execution(
+            script,
+            config,
+            output_path=output_path,
+            explicit_overrides=explicit_overrides,
+            cli_voices=cli_voices,
+            cast_voices=cast_voices,
+            cli_base_dir=cli_base_dir,
+            require_output_path=True,
+            allow_provider_create=True,
+            emit_events=True,
+        )
+        assert prep.out_path is not None
+        merged_cfg = prep.merged_cfg
+        out_path = prep.out_path
+        validated_transcript_formats = prep.validated_transcript_formats
+        show_notes_out_path = prep.show_notes_out_path
+        validated_qc_profile = prep.validated_qc_profile
+        qc_report_out_path = prep.qc_report_out_path
+        save_voices_path = prep.save_voices_path
+        parsed = prep.parsed
+        overrides = prep.overrides
+        resolved = prep.resolved
+        registry_instance = prep.registry_instance
+        active_provider = prep.active_provider
+        owns_provider = prep.owns_provider
+        caps = prep.caps
+        speaker_canonical_instruct = prep.speaker_canonical_instruct
+        speaker_anchors = prep.speaker_anchors
+        speaker_anchor_seeds = prep.speaker_anchor_seeds
+        speaker_prompt_keys = prep.speaker_prompt_keys
+        turn_eff_speeds = prep.turn_eff_speeds
+        turn_eff_langs = prep.turn_eff_langs
+        turn_eff_denoise = prep.turn_eff_denoise
+        turn_synth_texts = prep.turn_synth_texts
+        turn_occ_indices = prep.turn_occ_indices
+        turn_seeds = prep.turn_seeds
+        turn_keys = prep.turn_keys
+
+        provider_closed = False
+
+        try:
+            intro_buf = (
+                _require_and_load_asset(
+                    resolved.intro_music, label="intro_music", source_path=parsed.source_path
+                )
+                if resolved.intro_music is not None
                 else None
             )
-            cached_prompt_paths[spk] = cached_pt
-            if spk in speakers_with_misses:
-                speakers_needing_prepare.append(spk)
-            elif save_voices_path is not None and resolved.voices[spk].lock_voice:
-                if cached_pt is not None:
-                    export_path = save_voices_path / speaker_export_filenames[spk]
-                    _atomic_copy_file(cached_pt, export_path)
-                    saved_voice_profiles[spk] = export_path
-                else:
-                    speakers_needing_prepare.append(spk)
-
-        turn_results: list[TurnAudio | None] = [
-            TurnAudio(speaker=turns[idx].speaker, buffer=buf) if buf is not None else None
-            for idx, buf in enumerate(cached_turn_buffers)
-        ]
-        turn_errors: list[TurnError] = []
-        successful_turns = sum(1 for buf in cached_turn_buffers if buf is not None)
-
-        if not speakers_needing_prepare:
-            self._emit(
-                "voices", len(speakers), len(speakers), "All voices and turns loaded from cache."
+            outro_buf = (
+                _require_and_load_asset(
+                    resolved.outro_music, label="outro_music", source_path=parsed.source_path
+                )
+                if resolved.outro_music is not None
+                else None
             )
-            self._emit("synthesize", len(turns), len(turns), "All turns loaded from cache.")
-        else:
-            owns_provider = self._injected_provider is None
-            if self._injected_provider is not None:
-                active_provider = self._injected_provider
-            else:
-                registry = self._registry if self._registry is not None else ProviderRegistry()
-                active_provider = _create_provider_from_registry(registry, resolved, merged_cfg)
+            bg_buf = (
+                _require_and_load_asset(
+                    resolved.background_music,
+                    label="background_music",
+                    source_path=parsed.source_path,
+                )
+                if resolved.background_music is not None
+                else None
+            )
 
-            try:
+            loaded_sfx: dict[int, SfxAudio] = {}
+            for item_idx, item in enumerate(parsed.items):
+                if isinstance(item, SfxItem):
+                    sfx_buf = _require_and_load_asset(
+                        item.path,
+                        label="@sfx",
+                        line=item.line_no if item.line_no > 0 else None,
+                        source_path=parsed.source_path,
+                    )
+                    loaded_sfx[item_idx] = SfxAudio(
+                        buffer=sfx_buf,
+                        gain_db=item.gain_db,
+                        mode=item.mode,
+                    )
+
+            self._emit("validate", 1, 1, "Script and assets validated.")
+
+            turns = parsed.turns
+            speakers = parsed.speakers
+            cache = PodgenCache(resolved.cache_dir)
+
+            # Step 1: Probe turn cache BEFORE touching TTS providers or model weights.
+            cached_turn_buffers: list[AudioBuffer | None] = [None] * len(turns)
+            cache_hits = 0
+            cache_misses = 0
+
+            if resolved.use_cache:
+                for idx, t_key in enumerate(turn_keys):
+                    cached_buf = cache.get_turn(t_key)
+                    if cached_buf is not None:
+                        cached_turn_buffers[idx] = cached_buf
+                        cache_hits += 1
+
+            speakers_with_misses: set[str] = {
+                turns[idx].speaker for idx in range(len(turns)) if cached_turn_buffers[idx] is None
+            }
+
+            prompt_ext = caps.prompt_extension
+            saved_voice_profiles: dict[str, Path] = {}
+            used_voice_stems: set[str] = set()
+            speaker_export_filenames: dict[str, str] = {
+                spk: _safe_speaker_filename(spk, used_voice_stems, ext=prompt_ext)
+                for spk in speakers
+            }
+
+            # Check which speakers actually need prepare_voice() vs can be satisfied purely from cache.
+            speakers_needing_prepare: list[str] = []
+            cached_prompt_paths: dict[str, Path | None] = {}
+            for spk in speakers:
+                p_key = speaker_prompt_keys[spk]
+                cached_pt = (
+                    cache.get_prompt_path(p_key, ext=prompt_ext)
+                    if (caps.supports_voice_profiles and resolved.use_cache and p_key != "unlocked")
+                    else None
+                )
+                cached_prompt_paths[spk] = cached_pt
+                if spk in speakers_with_misses:
+                    speakers_needing_prepare.append(spk)
+                elif save_voices_path is not None and resolved.voices[spk].lock_voice:
+                    if cached_pt is not None:
+                        export_path = save_voices_path / speaker_export_filenames[spk]
+                        _atomic_copy_file(cached_pt, export_path)
+                        saved_voice_profiles[spk] = export_path
+                    else:
+                        speakers_needing_prepare.append(spk)
+
+            turn_results: list[TurnAudio | None] = [
+                TurnAudio(
+                    speaker=turns[idx].speaker,
+                    buffer=buf,
+                    turn_index=idx,
+                    line_no=turns[idx].line_no,
+                    text=turns[idx].text,
+                )
+                if buf is not None
+                else None
+                for idx, buf in enumerate(cached_turn_buffers)
+            ]
+            turn_errors: list[TurnError] = []
+            successful_turns = sum(1 for buf in cached_turn_buffers if buf is not None)
+
+            if not speakers_needing_prepare:
+                self._emit(
+                    "voices",
+                    len(speakers),
+                    len(speakers),
+                    "All voices and turns loaded from cache.",
+                )
+                self._emit("synthesize", len(turns), len(turns), "All turns loaded from cache.")
+            else:
+                if active_provider is None:
+                    reg = registry_instance if registry_instance is not None else ProviderRegistry()
+                    active_provider = _create_provider_from_registry(
+                        reg,
+                        resolved,
+                        merged_cfg,
+                        explicit_model="model" in overrides,
+                    )
+                    owns_provider = True
+
                 voice_handles: dict[str, VoiceHandle | None] = {}
                 failed_prepare_errors: dict[
                     str, TTSSynthesisError | AudioProcessingError | RuntimeError
@@ -734,13 +1664,18 @@ class PodcastPipeline:
 
                     voice_handles[spk] = handle
 
-                    if handle is not None and handle.payload is not None:
+                    if (
+                        handle is not None
+                        and handle.payload is not None
+                        and caps.supports_voice_profiles
+                    ):
                         if resolved.use_cache and cached_pt is None and p_key != "unlocked":
                             cache.save_prompt(
                                 p_key,
                                 handle,
                                 active_provider,
                                 metadata={"speaker": spk, "mode": eff_prof.mode},
+                                ext=prompt_ext,
                             )
                         if save_voices_path is not None and spk not in saved_voice_profiles:
                             save_voices_path.mkdir(parents=True, exist_ok=True)
@@ -775,8 +1710,12 @@ class PodcastPipeline:
                     eff_speed = turn_eff_speeds[turn_idx]
                     eff_lang = turn_eff_langs[turn_idx]
                     eff_denoise = turn_eff_denoise[turn_idx]
+                    synth_text = turn_synth_texts[turn_idx]
+                    occ_idx = turn_occ_indices[turn_idx]
                     t_seed = turn_seeds[turn_idx]
                     t_key = turn_keys[turn_idx]
+                    eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
+                    is_whisper = _is_whisper_profile(eff_prof, speaker_canonical_instruct[spk])
 
                     # Reuse Tier 1 / Tier 2a anchor_audio directly when parameters match.
                     reused_anchor: AudioBuffer | None = None
@@ -790,54 +1729,152 @@ class PodcastPipeline:
                     ):
                         reused_anchor = _coerce_anchor_buffer(handle.anchor_audio)
 
+                    anchor_anomalies: tuple[TurnAnomaly, ...] = ()
                     if reused_anchor is not None:
-                        turn_buf = reused_anchor
-                        if resolved.use_cache:
-                            cache.save_turn(
-                                t_key,
-                                turn_buf,
-                                metadata={"speaker": spk, "line_no": turn.line_no},
-                            )
-                        turn_results[turn_idx] = TurnAudio(speaker=spk, buffer=turn_buf)
-                        successful_turns += 1
-                        self._emit(
-                            "synthesize",
-                            turn_idx + 1,
-                            total_turns,
-                            f"Turn {turn_idx + 1}/{total_turns} (anchor reused)",
+                        anchor_anomalies = inspect_turn_audio(
+                            reused_anchor,
+                            turn.text,
+                            speed=eff_speed,
+                            is_whisper=is_whisper,
                         )
-                        continue
+                        if not anchor_anomalies:
+                            turn_buf = reused_anchor
+                            if resolved.use_cache:
+                                cache.save_turn(
+                                    t_key,
+                                    turn_buf,
+                                    metadata={"speaker": spk, "line_no": turn.line_no},
+                                )
+                            turn_results[turn_idx] = TurnAudio(
+                                speaker=spk,
+                                buffer=turn_buf,
+                                turn_index=turn_idx,
+                                line_no=turn.line_no,
+                                text=turn.text,
+                            )
+                            successful_turns += 1
+                            self._emit(
+                                "synthesize",
+                                turn_idx + 1,
+                                total_turns,
+                                f"Turn {turn_idx + 1}/{total_turns} (anchor reused)",
+                            )
+                            continue
 
                     try:
                         if spk in failed_prepare_errors:
                             raise failed_prepare_errors[spk]
                         req_speed = eff_speed if active_provider.supports_native_speed else 1.0
-                        req = SynthesisRequest(
-                            text=turn.text,
-                            speaker=spk,
-                            profile=eff_prof,
-                            language=eff_lang,
-                            speed=req_speed,
-                            seed=t_seed,
-                            denoise=eff_denoise,
-                            num_step=resolved.num_step,
-                            guidance_scale=resolved.guidance_scale,
-                            normalize_text=resolved.normalize_text,
-                        )
-                        synth = active_provider.synthesize(req, handle)
-                        turn_buf = AudioBuffer.from_synthesized(synth)
-                        if (
-                            not active_provider.supports_native_speed
-                            and abs(eff_speed - 1.0) > 1e-6
+
+                        if reused_anchor is not None:
+                            best_buf = reused_anchor
+                            best_anomalies = anchor_anomalies
+                        else:
+                            req = SynthesisRequest(
+                                text=synth_text,
+                                speaker=spk,
+                                profile=eff_prof,
+                                language=eff_lang,
+                                speed=req_speed,
+                                seed=t_seed,
+                                denoise=eff_denoise,
+                                num_step=resolved.num_step,
+                                guidance_scale=resolved.guidance_scale,
+                                normalize_text=resolved.normalize_text,
+                            )
+                            synth = active_provider.synthesize(req, handle)
+                            best_buf = AudioBuffer.from_synthesized(synth)
+                            if (
+                                not active_provider.supports_native_speed
+                                and abs(eff_speed - 1.0) > 1e-6
+                            ):
+                                best_buf = time_stretch(best_buf, eff_speed)
+                            best_anomalies = inspect_turn_audio(
+                                best_buf,
+                                turn.text,
+                                speed=eff_speed,
+                                is_whisper=is_whisper,
+                            )
+
+                        if best_anomalies and merged_cfg.qc_retry_attempts > 0:
+                            for attempt in range(1, merged_cfg.qc_retry_attempts + 1):
+                                retry_seed = (
+                                    derive_turn_seed(
+                                        eff_speaker_seed,
+                                        spk,
+                                        turn.text,
+                                        occ_idx,
+                                        attempt=attempt,
+                                    )
+                                    if eff_speaker_seed is not None
+                                    else None
+                                )
+                                retry_req = SynthesisRequest(
+                                    text=synth_text,
+                                    speaker=spk,
+                                    profile=eff_prof,
+                                    language=eff_lang,
+                                    speed=req_speed,
+                                    seed=retry_seed,
+                                    denoise=eff_denoise,
+                                    num_step=resolved.num_step,
+                                    guidance_scale=resolved.guidance_scale,
+                                    normalize_text=resolved.normalize_text,
+                                )
+                                retry_synth = active_provider.synthesize(retry_req, handle)
+                                cand_buf = AudioBuffer.from_synthesized(retry_synth)
+                                if (
+                                    not active_provider.supports_native_speed
+                                    and abs(eff_speed - 1.0) > 1e-6
+                                ):
+                                    cand_buf = time_stretch(cand_buf, eff_speed)
+                                cand_anomalies = inspect_turn_audio(
+                                    cand_buf,
+                                    turn.text,
+                                    speed=eff_speed,
+                                    is_whisper=is_whisper,
+                                )
+                                if len(cand_anomalies) < len(best_anomalies):
+                                    best_buf = cand_buf
+                                    best_anomalies = cand_anomalies
+                                if not best_anomalies:
+                                    break
+
+                        if best_anomalies:
+                            codes = ", ".join(a.code for a in best_anomalies)
+                            details = "; ".join(f"{a.code}: {a.message}" for a in best_anomalies)
+                            logger.warning(
+                                "Turn %d (line %s, speaker=%r) failed audio anomaly check "
+                                "after %d retry attempt(s) [%s]: %s",
+                                turn_idx,
+                                turn.line_no,
+                                spk,
+                                merged_cfg.qc_retry_attempts,
+                                codes,
+                                details,
+                            )
+                            if merged_cfg.qc_strict:
+                                raise TTSSynthesisError(
+                                    f"Turn {turn_idx} (speaker '{spk}') rejected by audio QC "
+                                    f"guard [{codes}]: {details}"
+                                )
+
+                        turn_buf = best_buf
+                        if resolved.use_cache and not any(
+                            a.code == "SILENT_TURN" for a in best_anomalies
                         ):
-                            turn_buf = time_stretch(turn_buf, eff_speed)
-                        if resolved.use_cache:
                             cache.save_turn(
                                 t_key,
                                 turn_buf,
                                 metadata={"speaker": spk, "line_no": turn.line_no},
                             )
-                        turn_results[turn_idx] = TurnAudio(speaker=spk, buffer=turn_buf)
+                        turn_results[turn_idx] = TurnAudio(
+                            speaker=spk,
+                            buffer=turn_buf,
+                            turn_index=turn_idx,
+                            line_no=turn.line_no,
+                            text=turn.text,
+                        )
                         successful_turns += 1
                     except (TTSSynthesisError, AudioProcessingError, RuntimeError) as exc:
                         err_type = type(exc).__name__
@@ -870,6 +1907,9 @@ class PodcastPipeline:
                                 speaker=spk,
                                 buffer=AudioBuffer.silence(2.0, active_provider.sample_rate, 1),
                                 is_error_fallback=True,
+                                turn_index=turn_idx,
+                                line_no=turn.line_no,
+                                text=turn.text,
                             )
 
                     self._emit(
@@ -878,9 +1918,13 @@ class PodcastPipeline:
                         total_turns,
                         f"Synthesized turn {turn_idx + 1}/{total_turns} ({spk}).",
                     )
-            finally:
-                if owns_provider:
-                    active_provider.close()
+
+            if owns_provider and active_provider is not None:
+                active_provider.close()
+                provider_closed = True
+        finally:
+            if owns_provider and active_provider is not None and not provider_closed:
+                active_provider.close()
 
         if len(turns) > 0 and successful_turns == 0:
             raise TTSSynthesisError(
@@ -933,6 +1977,29 @@ class PodcastPipeline:
             f"Mastered to {mix_result.integrated_lufs:.1f} LUFS "
             f"(peak {mix_result.true_peak_dbtp:.1f} dBTP).",
         )
+
+        eff_qc_profile = validated_qc_profile or (
+            "mono_speech" if mix_result.buffer.num_channels == 1 else "apple_podcasts"
+        )
+        qc_report = evaluate_qc(
+            mix_result.loudness_metrics or mix_result.buffer,
+            profile=eff_qc_profile,
+            limiter=mix_result.limiter_stats,
+            speaker_lufs=mix_result.speaker_lufs,
+        )
+        exported_qc_report_path: Path | None = None
+        if qc_report_out_path is not None:
+            exported_qc_report_path = _atomic_write_text(
+                qc_report_out_path,
+                json.dumps(qc_report.to_dict(), indent=2) + "\n",
+            )
+        if merged_cfg.qc_strict and not qc_report.passed:
+            failed_summary = "; ".join(
+                f"{check.name}: {check.detail}" for check in qc_report.checks if not check.passed
+            )
+            raise AudioProcessingError(
+                f"Broadcast QC failed for profile '{qc_report.profile}': {failed_summary}"
+            )
 
         self._emit("export", 0, 1, f"Exporting audio to '{out_path}'...")
         exported_path = export_audio(
@@ -989,6 +2056,26 @@ class PodcastPipeline:
                 export_audio(mix_result.buffer, ch_path, metadata=parsed.metadata)
                 chapter_files.append(ch_path)
 
+        transcript_files: dict[str, Path] = {}
+        if validated_transcript_formats:
+            transcript_files = export_transcripts(
+                mix_result.turns,
+                exported_path,
+                validated_transcript_formats,
+                chapters=mix_result.chapters,
+                metadata=parsed.metadata,
+            )
+
+        exported_show_notes: Path | None = None
+        if show_notes_out_path is not None:
+            exported_show_notes = export_show_notes(
+                parsed.metadata,
+                show_notes_out_path,
+                chapters=mix_result.chapters,
+                turns=mix_result.turns,
+                duration_s=mix_result.buffer.duration_s,
+            )
+
         self._emit("export", 1, 1, f"Exported podcast to '{exported_path}'.")
 
         return PipelineResult(
@@ -1004,6 +2091,11 @@ class PodcastPipeline:
             cache_hits=cache_hits,
             cache_misses=cache_misses,
             errors=tuple(turn_errors),
+            turns=mix_result.turns,
+            transcript_files=transcript_files,
+            show_notes_path=exported_show_notes,
+            qc_report=qc_report,
+            qc_report_path=exported_qc_report_path,
         )
 
     generate = run

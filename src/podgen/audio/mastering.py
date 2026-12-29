@@ -7,20 +7,53 @@ import math
 import shutil
 import subprocess
 import threading
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 from scipy.ndimage import minimum_filter1d, uniform_filter1d
-from scipy.signal import resample_poly
 from scipy.signal.windows import hann
 
 from podgen.audio.buffer import AudioBuffer, _require_finite_float
-from podgen.audio.loudness import measure_integrated_lufs, measure_true_peak_dbtp
+from podgen.audio.loudness import (
+    _peak_4x_per_frame,
+    measure_integrated_lufs,
+    measure_true_peak_dbtp,
+)
 from podgen.exceptions import AudioProcessingError
 
 _EXACT_ENV_MAX_FRAMES: int = 300_000
+_RELEASE_CHUNK_FRAMES: int = 65_536
 _STREAM_CHUNK_BYTES: int = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class LimiterStats:
+    """Summary telemetry from Stage 6 brickwall true-peak limiting.
+
+    ``max_gain_reduction_db`` and ``mean_gain_reduction_db`` are non-negative dB
+    attenuations (``0.0`` when no limiting occurred).
+    """
+
+    true_peak_dbtp: float
+    max_gain_reduction_db: float
+    mean_gain_reduction_db: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary representation (non-finite floats -> None)."""
+        return {
+            "true_peak_dbtp": float(self.true_peak_dbtp)
+            if math.isfinite(self.true_peak_dbtp)
+            else None,
+            "max_gain_reduction_db": float(self.max_gain_reduction_db)
+            if math.isfinite(self.max_gain_reduction_db)
+            else None,
+            "mean_gain_reduction_db": float(self.mean_gain_reduction_db)
+            if math.isfinite(self.mean_gain_reduction_db)
+            else None,
+        }
 
 
 def _compute_envelope_follower(
@@ -196,15 +229,89 @@ def align_final_lufs(
     return _align_lufs_clamped(buf, target_lufs, max_adjustment_db=max_adjustment_db)
 
 
-def limit_true_peak(
+def _monotonic_release(
+    g_min: NDArray[np.float64],
+    *,
+    sample_rate: int,
+    release_ms: float,
+) -> NDArray[np.float64]:
+    """Compute exact monotonic release envelope (always <= ``g_min[n]``) with O(1) temp memory.
+
+    Idle regions where ``g_min == 1.0`` follow the closed-form geometric decay
+    ``1.0 - (1.0 - cur) * alpha_rel**k`` in vectorized NumPy rather than per-sample Python loops.
+    """
+    n = int(g_min.shape[0])
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    alpha_rel = math.exp(-1.0 / ((release_ms / 1000.0) * sample_rate))
+    if alpha_rel <= 0.0:
+        return np.array(g_min, dtype=np.float64, copy=True)
+
+    active = g_min < 1.0
+    if not bool(np.any(active)):
+        return np.ones(n, dtype=np.float64)
+
+    padded = np.empty(n + 2, dtype=np.bool_)
+    padded[0] = False
+    padded[1:-1] = active
+    padded[-1] = False
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+
+    decay_rate = -math.log(alpha_rel)
+    max_tail = min(n, max(1, math.ceil(-math.log(1e-15) / max(decay_rate, 1e-12))))
+    decay_table = np.power(alpha_rel, np.arange(1, max_tail + 1, dtype=np.float64))
+    one_minus_alpha = 1.0 - alpha_rel
+
+    g_rel = np.ones(n, dtype=np.float64)
+    cur = 1.0
+    prev_end = 0
+
+    for idx_pair in range(0, len(edges), 2):
+        run_start = int(edges[idx_pair])
+        run_end = int(edges[idx_pair + 1])
+
+        gap = run_start - prev_end
+        if gap > 0 and cur < 1.0:
+            tail = min(gap, max_tail)
+            g_rel[prev_end : prev_end + tail] = 1.0 - (1.0 - cur) * decay_table[:tail]
+            cur = float(g_rel[prev_end + tail - 1]) if tail == gap else 1.0
+
+        for c_start in range(run_start, run_end, _RELEASE_CHUNK_FRAMES):
+            c_end = min(run_end, c_start + _RELEASE_CHUNK_FRAMES)
+            chunk_in: list[float] = g_min[c_start:c_end].tolist()
+            chunk_out: list[float] = [0.0] * len(chunk_in)
+            for idx, target_g in enumerate(chunk_in):
+                if target_g <= cur:
+                    cur = target_g
+                else:
+                    cur = min(target_g, alpha_rel * cur + one_minus_alpha * target_g)
+                chunk_out[idx] = cur
+            g_rel[c_start:c_end] = chunk_out
+
+        prev_end = run_end
+
+    trailing_gap = n - prev_end
+    if trailing_gap > 0 and cur < 1.0:
+        tail = min(trailing_gap, max_tail)
+        g_rel[prev_end : prev_end + tail] = 1.0 - (1.0 - cur) * decay_table[:tail]
+
+    return g_rel
+
+
+def limit_true_peak_with_stats(
     buf: AudioBuffer,
     *,
     ceiling_dbtp: float = -1.0,
     lookahead_ms: float = 5.0,
     attack_ms: float = 2.0,
     release_ms: float = 80.0,
-) -> AudioBuffer:
-    """Stage 6 zero-phase centered 4x oversampled lookahead brickwall true-peak limiter."""
+) -> tuple[AudioBuffer, LimiterStats]:
+    """Stage 6 zero-phase centered 4x oversampled lookahead brickwall true-peak limiter with stats.
+
+    Returns ``(limited_buffer, LimiterStats)`` while reusing the 4x true-peak measurement
+    so callers do not incur a redundant 4x oversampled resampling pass.
+    """
     if not isinstance(buf, AudioBuffer):
         raise AudioProcessingError(
             f"limit_true_peak expects an AudioBuffer, got {type(buf).__name__}."
@@ -217,34 +324,50 @@ def limit_true_peak(
         raise AudioProcessingError(f"release_ms must be > 0, got {rel_ms!r}.")
 
     if buf.is_silent or buf.num_frames == 0:
-        return buf
+        peak_sil = buf.peak_linear
+        tp_sil = -math.inf if peak_sil < 1e-12 else 20.0 * math.log10(peak_sil)
+        return buf, LimiterStats(
+            true_peak_dbtp=tp_sil,
+            max_gain_reduction_db=0.0,
+            mean_gain_reduction_db=0.0,
+        )
 
     effective_ceil_db = ceil_db - 0.002
     ceiling_lin = 10.0 ** (effective_ceil_db / 20.0)
     n = buf.num_frames
-    ch = buf.num_channels
-    samples_f64 = buf.samples.astype(np.float64)
 
     if n == 1:
         peak_1 = buf.peak_linear
         if peak_1 <= ceiling_lin:
-            return buf
+            tp_1 = -math.inf if peak_1 < 1e-12 else 20.0 * math.log10(peak_1)
+            return buf, LimiterStats(
+                true_peak_dbtp=tp_1,
+                max_gain_reduction_db=0.0,
+                mean_gain_reduction_db=0.0,
+            )
         scale = (ceiling_lin * (1.0 - 1e-6)) / peak_1
-        return AudioBuffer(
-            samples=(samples_f64 * scale).astype(np.float32), sample_rate=buf.sample_rate
+        out_1 = AudioBuffer(
+            samples=(buf.samples.astype(np.float64) * scale).astype(np.float32),
+            sample_rate=buf.sample_rate,
+        )
+        out_peak_1 = out_1.peak_linear
+        tp_out_1 = -math.inf if out_peak_1 < 1e-12 else 20.0 * math.log10(out_peak_1)
+        gr_1 = max(0.0, -20.0 * math.log10(max(scale, 1e-12)))
+        return out_1, LimiterStats(
+            true_peak_dbtp=tp_out_1,
+            max_gain_reduction_db=gr_1,
+            mean_gain_reduction_db=gr_1,
         )
 
-    upsampled_raw = resample_poly(samples_f64, 4, 1, axis=0)
-    upsampled = np.asarray(upsampled_raw, dtype=np.float64)
-    expected_4x = 4 * n
-    if upsampled.shape[0] < expected_4x:
-        upsampled = np.pad(upsampled, ((0, expected_4x - upsampled.shape[0]), (0, 0)), mode="edge")
-    elif upsampled.shape[0] > expected_4x:
-        upsampled = upsampled[:expected_4x, :]
-
-    peak_4x: NDArray[np.float64] = np.max(np.abs(upsampled.reshape(n, 4, ch)), axis=(1, 2))
-    if float(np.max(peak_4x)) <= ceiling_lin:
-        return buf
+    peak_4x = _peak_4x_per_frame(buf.samples)
+    max_peak_4x = float(np.max(peak_4x))
+    if max_peak_4x <= ceiling_lin:
+        tp_clean = -math.inf if max_peak_4x < 1e-12 else 20.0 * math.log10(max_peak_4x)
+        return buf, LimiterStats(
+            true_peak_dbtp=tp_clean,
+            max_gain_reduction_db=0.0,
+            mean_gain_reduction_db=0.0,
+        )
 
     g_inst: NDArray[np.float64] = np.minimum(1.0, ceiling_lin / np.maximum(peak_4x, 1e-12))
 
@@ -256,20 +379,7 @@ def limit_true_peak(
         g_min = g_inst.copy()
 
     # Monotonic release: always <= g_min[n] at every sample.
-    alpha_rel = math.exp(-1.0 / ((rel_ms / 1000.0) * buf.sample_rate))
-    one_minus_alpha = 1.0 - alpha_rel
-    g_min_list: list[float] = g_min.tolist()
-    g_rel_list: list[float] = [0.0] * n
-    cur = g_min_list[0]
-    g_rel_list[0] = cur
-    for idx in range(1, n):
-        target_g = g_min_list[idx]
-        if target_g <= cur:
-            cur = target_g
-        else:
-            cur = min(target_g, alpha_rel * cur + one_minus_alpha * target_g)
-        g_rel_list[idx] = cur
-    g_rel = np.array(g_rel_list, dtype=np.float64)
+    g_rel = _monotonic_release(g_min, sample_rate=buf.sample_rate, release_ms=rel_ms)
 
     # Zero-phase centered symmetric attack smoothing with A <= L.
     half_a = min(half_l, round((att_ms / 1000.0) * buf.sample_rate))
@@ -279,17 +389,66 @@ def limit_true_peak(
     else:
         g_smooth = g_rel
 
-    limited = (samples_f64 * g_smooth[:, np.newaxis]).astype(np.float32)
+    limited = (buf.samples.astype(np.float64) * g_smooth[:, np.newaxis]).astype(np.float32)
     out = AudioBuffer(samples=limited, sample_rate=buf.sample_rate)
 
     residual_dbtp = measure_true_peak_dbtp(out)
+    trim_factor = 1.0
+    final_tp_dbtp = residual_dbtp
     if math.isfinite(residual_dbtp) and residual_dbtp > effective_ceil_db:
         residual_peak = 10.0 ** (residual_dbtp / 20.0)
         trim_factor = (ceiling_lin * (1.0 - 1e-6)) / residual_peak
         trimmed = (out.samples.astype(np.float64) * trim_factor).astype(np.float32)
         out = AudioBuffer(samples=trimmed, sample_rate=buf.sample_rate)
+        final_tp_dbtp = residual_dbtp + 20.0 * math.log10(max(trim_factor, 1e-12))
 
-    return out
+    effective_gain = np.maximum(g_smooth * trim_factor, 1e-12)
+    gr_db = np.maximum(0.0, -20.0 * np.log10(effective_gain))
+    stats = LimiterStats(
+        true_peak_dbtp=final_tp_dbtp,
+        max_gain_reduction_db=float(np.max(gr_db)),
+        mean_gain_reduction_db=float(np.mean(gr_db)),
+    )
+    return out, stats
+
+
+def limit_true_peak(
+    buf: AudioBuffer,
+    *,
+    ceiling_dbtp: float = -1.0,
+    lookahead_ms: float = 5.0,
+    attack_ms: float = 2.0,
+    release_ms: float = 80.0,
+) -> AudioBuffer:
+    """Stage 6 zero-phase centered 4x oversampled lookahead brickwall true-peak limiter."""
+    return limit_true_peak_with_stats(
+        buf,
+        ceiling_dbtp=ceiling_dbtp,
+        lookahead_ms=lookahead_ms,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+    )[0]
+
+
+def master_audio_with_stats(
+    buf: AudioBuffer,
+    target_lufs: float,
+    *,
+    ceiling_dbtp: float = -1.0,
+    max_adjustment_db: float = 12.0,
+    lookahead_ms: float = 5.0,
+    attack_ms: float = 2.0,
+    release_ms: float = 80.0,
+) -> tuple[AudioBuffer, LimiterStats]:
+    """Run Stage 5 final LUFS alignment followed by Stage 6 true-peak limiting with telemetry."""
+    aligned = align_final_lufs(buf, target_lufs, max_adjustment_db=max_adjustment_db)
+    return limit_true_peak_with_stats(
+        aligned,
+        ceiling_dbtp=ceiling_dbtp,
+        lookahead_ms=lookahead_ms,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+    )
 
 
 def master_audio(
@@ -303,14 +462,15 @@ def master_audio(
     release_ms: float = 80.0,
 ) -> AudioBuffer:
     """Run Stage 5 final LUFS alignment followed by Stage 6 true-peak limiting."""
-    aligned = align_final_lufs(buf, target_lufs, max_adjustment_db=max_adjustment_db)
-    return limit_true_peak(
-        aligned,
+    return master_audio_with_stats(
+        buf,
+        target_lufs,
         ceiling_dbtp=ceiling_dbtp,
+        max_adjustment_db=max_adjustment_db,
         lookahead_ms=lookahead_ms,
         attack_ms=attack_ms,
         release_ms=release_ms,
-    )
+    )[0]
 
 
 def build_atempo_filter_chain(speed: float) -> str:
@@ -544,12 +704,15 @@ def time_stretch(
 
 
 __all__ = [
+    "LimiterStats",
     "align_final_lufs",
     "build_atempo_filter_chain",
     "compress_dynamic_range",
     "compress_speech_bus",
     "limit_true_peak",
+    "limit_true_peak_with_stats",
     "master_audio",
+    "master_audio_with_stats",
     "realign_speech_bus_lufs",
     "time_stretch",
 ]

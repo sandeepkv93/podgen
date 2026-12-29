@@ -9,6 +9,7 @@ import logging
 import os
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +19,19 @@ from podgen.audio.buffer import AudioBuffer
 from podgen.audio.io import load_audio
 from podgen.exceptions import AudioProcessingError, CacheError, MissingDependencyError
 from podgen.models import VoiceHandle, VoiceMode
-from podgen.tts.base import TTSProvider
+from podgen.tts.base import TTSProvider, get_provider_capabilities
 
 logger = logging.getLogger("podgen.cache")
 
 CACHE_SCHEMA_VERSION = 1
 _HASH_CHUNK_BYTES = 65536
+
+
+def _normalize_prompt_ext(ext: str) -> str:
+    cleaned = ext.strip()
+    if not cleaned:
+        return ".pt"
+    return cleaned if cleaned.startswith(".") else f".{cleaned}"
 
 
 def _safe_unlink(path: Path) -> None:
@@ -76,6 +84,22 @@ def _hash_tuple(items: tuple[Any, ...]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _finalize_hash_tuple(
+    base_items: tuple[Any, ...],
+    *,
+    provider_options: tuple[tuple[str, str], ...] = (),
+    provider_fingerprint: str = "",
+) -> str:
+    extra: list[Any] = []
+    if provider_options:
+        extra.append([list(pair) for pair in provider_options])
+    if provider_fingerprint:
+        extra.append(provider_fingerprint)
+    if not extra:
+        return _hash_tuple(base_items)
+    return _hash_tuple((*base_items, *extra))
+
+
 def compute_prompt_key(
     *,
     provider_name: str,
@@ -93,17 +117,33 @@ def compute_prompt_key(
     ref_text: str | None = None,
     asr_model_id: str | None = None,
     profile_path: Path | None = None,
+    voice_id: str | None = None,
+    provider_options: tuple[tuple[str, str], ...] = (),
+    provider_fingerprint: str = "",
 ) -> str:
     """Compute the deterministic content-addressed key for a speaker's voice prompt."""
     if mode in ("design", "auto") and not lock_voice:
         return "unlocked"
+
+    if mode == "voice":
+        return _finalize_hash_tuple(
+            (
+                CACHE_SCHEMA_VERSION,
+                provider_name,
+                model_id,
+                "voice",
+                voice_id or "",
+            ),
+            provider_options=provider_options,
+            provider_fingerprint=provider_fingerprint,
+        )
 
     if mode == "clone":
         if ref_audio is None:
             raise CacheError("compute_prompt_key(mode='clone') requires 'ref_audio'.")
         ref_hash = sha256_file_bytes(ref_audio)
         effective_asr = (asr_model_id or "") if not ref_text else ""
-        return _hash_tuple(
+        return _finalize_hash_tuple(
             (
                 CACHE_SCHEMA_VERSION,
                 provider_name,
@@ -112,24 +152,28 @@ def compute_prompt_key(
                 ref_hash,
                 ref_text or "",
                 effective_asr,
-            )
+            ),
+            provider_options=provider_options,
+            provider_fingerprint=provider_fingerprint,
         )
 
     if mode == "profile":
         if profile_path is None:
             raise CacheError("compute_prompt_key(mode='profile') requires 'profile_path'.")
         profile_hash = sha256_file_bytes(profile_path)
-        return _hash_tuple(
+        return _finalize_hash_tuple(
             (
                 CACHE_SCHEMA_VERSION,
                 provider_name,
                 model_id,
                 "profile",
                 profile_hash,
-            )
+            ),
+            provider_options=provider_options,
+            provider_fingerprint=provider_fingerprint,
         )
 
-    return _hash_tuple(
+    return _finalize_hash_tuple(
         (
             CACHE_SCHEMA_VERSION,
             provider_name,
@@ -142,7 +186,9 @@ def compute_prompt_key(
             int(num_step),
             float(guidance_scale),
             bool(normalize_text),
-        )
+        ),
+        provider_options=provider_options,
+        provider_fingerprint=provider_fingerprint,
     )
 
 
@@ -160,9 +206,10 @@ def compute_turn_key(
     num_step: int = 32,
     guidance_scale: float = 2.0,
     normalize_text: bool = False,
+    provider_fingerprint: str = "",
 ) -> str:
     """Compute the deterministic content-addressed key for a synthesized dialogue turn."""
-    return _hash_tuple(
+    return _finalize_hash_tuple(
         (
             CACHE_SCHEMA_VERSION,
             provider_name,
@@ -177,7 +224,8 @@ def compute_turn_key(
             int(num_step),
             float(guidance_scale),
             bool(normalize_text),
-        )
+        ),
+        provider_fingerprint=provider_fingerprint,
     )
 
 
@@ -198,8 +246,13 @@ class PodgenCache:
     def turn_paths(self, turn_key: str) -> tuple[Path, Path]:
         return self.turns_dir / f"{turn_key}.wav", self.turns_dir / f"{turn_key}.json"
 
-    def prompt_paths(self, prompt_key: str) -> tuple[Path, Path]:
-        return self.prompts_dir / f"{prompt_key}.pt", self.prompts_dir / f"{prompt_key}.json"
+    def prompt_paths(self, prompt_key: str, *, ext: str = ".pt") -> tuple[Path, Path]:
+        norm_ext = _normalize_prompt_ext(ext)
+        meta_suffix = ".meta.json" if norm_ext == ".json" else ".json"
+        return (
+            self.prompts_dir / f"{prompt_key}{norm_ext}",
+            self.prompts_dir / f"{prompt_key}{meta_suffix}",
+        )
 
     def get_turn(self, turn_key: str) -> AudioBuffer | None:
         """Load a cached turn WAV if both WAV and metadata are intact; purge on corruption."""
@@ -290,12 +343,12 @@ class PodgenCache:
             raise
         return wav_path
 
-    def get_prompt_path(self, prompt_key: str) -> Path | None:
-        """Return validated cached prompt ``.pt`` path, or purge and return ``None`` on corruption."""
+    def get_prompt_path(self, prompt_key: str, *, ext: str = ".pt") -> Path | None:
+        """Return validated cached prompt path, or purge and return ``None`` on corruption."""
         if not prompt_key or prompt_key == "unlocked":
             return None
 
-        pt_path, meta_path = self.prompt_paths(prompt_key)
+        pt_path, meta_path = self.prompt_paths(prompt_key, ext=ext)
         pt_exists = pt_path.exists()
         meta_exists = meta_path.exists()
         if not pt_exists and not meta_exists:
@@ -351,8 +404,10 @@ class PodgenCache:
         handle: VoiceHandle,
         provider: TTSProvider,
         metadata: Mapping[str, Any] | None = None,
+        *,
+        ext: str | None = None,
     ) -> Path:
-        """Atomically persist a locked voice prompt ``.pt`` and its JSON sidecar."""
+        """Atomically persist a locked voice prompt file and its JSON sidecar."""
         if not prompt_key or prompt_key == "unlocked":
             raise CacheError("Cannot cache an unlocked voice prompt.")
         if handle.payload is None:
@@ -360,8 +415,11 @@ class PodgenCache:
                 f"Cannot cache VoiceHandle for speaker '{handle.speaker}' without a payload."
             )
 
+        resolved_ext = (
+            ext if ext is not None else get_provider_capabilities(provider).prompt_extension
+        )
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
-        pt_path, meta_path = self.prompt_paths(prompt_key)
+        pt_path, meta_path = self.prompt_paths(prompt_key, ext=resolved_ext)
         tmp_pt = self.prompts_dir / f".tmp_{os.getpid()}_{uuid.uuid4().hex}_{pt_path.name}"
 
         try:
@@ -394,9 +452,79 @@ class PodgenCache:
             raise
         return pt_path
 
+    def stats(self) -> CacheStats:
+        """Return entry counts and total disk usage for this cache directory."""
+        turn_entries = 0
+        prompt_entries = 0
+        total_bytes = 0
+
+        if self.turns_dir.is_dir():
+            for entry in self.turns_dir.iterdir():
+                if entry.name.startswith(".tmp_") or not entry.is_file():
+                    continue
+                if entry.suffix == ".wav":
+                    turn_entries += 1
+                with contextlib.suppress(OSError):
+                    total_bytes += entry.stat().st_size
+
+        if self.prompts_dir.is_dir():
+            prompt_files = [
+                e
+                for e in self.prompts_dir.iterdir()
+                if not e.name.startswith(".tmp_") and e.is_file()
+            ]
+            prompt_names = {e.name for e in prompt_files}
+            for entry in prompt_files:
+                is_sidecar = entry.name.endswith(".meta.json") or (
+                    entry.suffix == ".json" and f"{entry.stem}.meta.json" not in prompt_names
+                )
+                if not is_sidecar:
+                    prompt_entries += 1
+                with contextlib.suppress(OSError):
+                    total_bytes += entry.stat().st_size
+
+        return CacheStats(
+            cache_dir=self.cache_dir,
+            turn_entries=turn_entries,
+            prompt_entries=prompt_entries,
+            total_bytes=total_bytes,
+        )
+
+    def clear(self, *, turns: bool = True, prompts: bool = True) -> int:
+        """Delete cached turn and/or prompt files and return the number of files removed."""
+        removed = 0
+        target_dirs: list[Path] = []
+        if turns:
+            target_dirs.append(self.turns_dir)
+        if prompts:
+            target_dirs.append(self.prompts_dir)
+
+        for directory in target_dirs:
+            if not directory.is_dir():
+                continue
+            for entry in list(directory.iterdir()):
+                if entry.is_file():
+                    try:
+                        entry.unlink()
+                        removed += 1
+                    except OSError as exc:
+                        logger.warning("Failed to remove cache file '%s': %s", entry, exc)
+        return removed
+
+
+@dataclass(frozen=True)
+class CacheStats:
+    """Summary statistics for a :class:`PodgenCache` directory."""
+
+    cache_dir: Path
+    turn_entries: int
+    prompt_entries: int
+    total_bytes: int
+
 
 __all__ = [
     "CACHE_SCHEMA_VERSION",
+    "CacheStats",
     "PodgenCache",
     "compute_prompt_key",
     "compute_turn_key",

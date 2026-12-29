@@ -391,8 +391,15 @@ def test_normalize_text_tn_precheck_runs_before_model_load(
         provider.synthesize(req_en)
     assert loader_called is False
 
-    # Non-EN/ZH language (e.g. "es") does not require tn
-    ok_provider = OmniVoiceProvider(model=_MockOmniVoiceModel(), normalize_text=True)
+    # Non-EN/ZH language (e.g. "es") does not require tn — even with lazy model_loader!
+    lazy_loaded = False
+
+    def ok_loader(**_: Any) -> OmniVoiceModelProtocol:
+        nonlocal lazy_loaded
+        lazy_loaded = True
+        return _MockOmniVoiceModel()
+
+    ok_provider = OmniVoiceProvider(model_loader=ok_loader, normalize_text=True)
     res = ok_provider.synthesize(
         SynthesisRequest(
             text="Hola amigos.",
@@ -402,6 +409,7 @@ def test_normalize_text_tn_precheck_runs_before_model_load(
             normalize_text=True,
         )
     )
+    assert lazy_loaded is True
     assert res.samples.size > 0
 
 

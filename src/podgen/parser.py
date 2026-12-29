@@ -374,6 +374,7 @@ def _parse_voices_mapping(
     default_denoise: bool,
     line: int | None,
     path: Path | None,
+    defer_preset_validation: bool = False,
 ) -> dict[str, VoiceProfile]:
     if raw_voices is None:
         return {}
@@ -400,6 +401,7 @@ def _parse_voices_mapping(
             known_presets=known_presets,
             instruct_validator=instruct_validator,
             default_denoise=default_denoise,
+            defer_preset_validation=defer_preset_validation,
         )
     return voices
 
@@ -458,6 +460,7 @@ class ScriptParser:
         validate_assets: bool = True,
         known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
         instruct_validator: Callable[[str], str] | None = None,
+        defer_preset_validation: bool = False,
     ) -> ParsedScript:
         """Parse a podcast script file (.txt, .md, .yaml, .yml, .json)."""
         file_path = Path(path)
@@ -497,6 +500,7 @@ class ScriptParser:
                 validate_assets=validate_assets,
                 known_presets=known_presets,
                 instruct_validator=instruct_validator,
+                defer_preset_validation=defer_preset_validation,
             )
 
         if suffix in {".yaml", ".yml"}:
@@ -517,6 +521,7 @@ class ScriptParser:
                 validate_assets=validate_assets,
                 known_presets=known_presets,
                 instruct_validator=instruct_validator,
+                defer_preset_validation=defer_preset_validation,
             )
 
         try:
@@ -534,6 +539,7 @@ class ScriptParser:
             validate_assets=validate_assets,
             known_presets=known_presets,
             instruct_validator=instruct_validator,
+            defer_preset_validation=defer_preset_validation,
         )
 
     def parse_text(
@@ -545,6 +551,7 @@ class ScriptParser:
         validate_assets: bool = True,
         known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
         instruct_validator: Callable[[str], str] | None = None,
+        defer_preset_validation: bool = False,
     ) -> ParsedScript:
         """Parse plain-text or Markdown script content with optional YAML frontmatter."""
         normalized = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -622,6 +629,7 @@ class ScriptParser:
                 default_denoise=default_denoise,
                 line=1,
                 path=source_path,
+                defer_preset_validation=defer_preset_validation,
             )
             body_lines = lines[close_idx + 1 :]
             body_start_line = close_idx + 2
@@ -779,6 +787,7 @@ class ScriptParser:
         validate_assets: bool = True,
         known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
         instruct_validator: Callable[[str], str] | None = None,
+        defer_preset_validation: bool = False,
     ) -> ParsedScript:
         """Parse a structured YAML/JSON script dictionary into a ParsedScript AST."""
         if not isinstance(data, Mapping):
@@ -820,6 +829,7 @@ class ScriptParser:
             default_denoise=default_denoise,
             line=None,
             path=source_path,
+            defer_preset_validation=defer_preset_validation,
         )
 
         if "items" not in data:
@@ -1258,6 +1268,7 @@ def parse_script(
     validate_assets: bool = True,
     known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
+    defer_preset_validation: bool = False,
 ) -> ParsedScript:
     """Convenience wrapper around ``ScriptParser().parse_file(...)``."""
     return ScriptParser().parse_file(
@@ -1265,6 +1276,7 @@ def parse_script(
         validate_assets=validate_assets,
         known_presets=known_presets,
         instruct_validator=instruct_validator,
+        defer_preset_validation=defer_preset_validation,
     )
 
 
@@ -1273,8 +1285,9 @@ def validate_script(
     *,
     voices: Mapping[str, VoiceProfile] | None = None,
     check_assets: bool = True,
-    known_presets: Collection[str] = BUILTIN_PRESET_NAMES,
+    known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
+    supported_modes: Collection[str] | None = None,
 ) -> ValidationReport:
     """Run structural, asset, voice, and OmniVoice inline-tag validation on a ParsedScript."""
     issues: list[ValidationIssue] = []
@@ -1347,14 +1360,31 @@ def validate_script(
                 )
 
     for speaker, profile in merged_voices.items():
-        if profile.preset is not None and profile.preset not in known_presets:
+        if supported_modes is not None and profile.mode not in supported_modes:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="UNSUPPORTED_VOICE_MODE",
+                    message=(
+                        f"Unsupported voice mode {profile.mode!r} for speaker '{speaker}'; "
+                        f"supported modes: {', '.join(sorted(supported_modes))}."
+                    ),
+                    speaker=speaker,
+                )
+            )
+        if (
+            profile.preset is not None
+            and known_presets is not None
+            and profile.preset not in known_presets
+        ):
+            available = ", ".join(sorted(known_presets)) if known_presets else "(none)"
             issues.append(
                 ValidationIssue(
                     severity="error",
                     code="UNKNOWN_PRESET",
                     message=(
                         f"Unknown voice preset {profile.preset!r} for speaker '{speaker}'. "
-                        f"Available presets: {', '.join(sorted(known_presets))}."
+                        f"Available presets: {available}."
                     ),
                     speaker=speaker,
                 )
@@ -1489,6 +1519,8 @@ def _voice_profile_to_dict(profile: VoiceProfile) -> dict[str, Any]:
         "ref_text": profile.ref_text,
         "profile_path": str(profile.profile_path) if profile.profile_path is not None else None,
         "preset": profile.preset,
+        "voice_id": profile.voice_id,
+        "provider_options": dict(profile.provider_options),
         "language": profile.language,
         "speed": profile.speed,
         "seed": profile.seed,

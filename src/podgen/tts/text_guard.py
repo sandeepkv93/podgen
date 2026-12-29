@@ -686,9 +686,23 @@ def derive_turn_seed(
     speaker: str,
     text: str,
     occurrence_index: int = 0,
+    *,
+    attempt: int = 0,
 ) -> int:
-    """Derive a content-stable 31-bit per-turn seed independent of absolute turn index."""
-    digest = hashlib.sha256(f"{base_seed}:{speaker}:{text}:{occurrence_index}".encode()).digest()
+    """Derive a content-stable 31-bit per-turn seed independent of absolute turn index.
+
+    When ``attempt == 0`` (the default), hashes the exact v2.0 input
+    ``"{base_seed}:{speaker}:{text}:{occurrence_index}"`` to preserve full cache and
+    seed compatibility. Retry attempts (``attempt > 0``) append ``":attempt={attempt}"``.
+    """
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        raise ValueError(f"attempt must be a non-negative integer, got {attempt!r}.")
+    key = (
+        f"{base_seed}:{speaker}:{text}:{occurrence_index}"
+        if attempt == 0
+        else f"{base_seed}:{speaker}:{text}:{occurrence_index}:attempt={attempt}"
+    )
+    digest = hashlib.sha256(key.encode()).digest()
     return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 

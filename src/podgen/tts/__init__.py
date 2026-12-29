@@ -6,12 +6,19 @@ or ``dotenv``.
 
 from __future__ import annotations
 
-from podgen.tts.base import TTSProvider
+from podgen.tts.base import ProviderCapabilities, TTSProvider, get_provider_capabilities
 from podgen.tts.fake import FakeTTSProvider
 from podgen.tts.omnivoice import (
     OmniVoiceModelProtocol,
     OmniVoiceProvider,
     resolve_device_and_dtype,
+)
+from podgen.tts.openai_compat import (
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL,
+    OPENAI_AUTO_VOICES,
+    OPENAI_VOICE_PRESETS,
+    OpenAICompatTTSProvider,
 )
 from podgen.tts.registry import ENTRY_POINT_GROUP, ProviderRegistry
 from podgen.tts.text_guard import (
@@ -53,10 +60,14 @@ __all__ = [
     "ALL_VALID_TOKENS",
     "CALIBRATION_PHRASES",
     "CLOSED_VOCAB_CATEGORIES",
+    "DEFAULT_OPENAI_BASE_URL",
+    "DEFAULT_OPENAI_MODEL",
     "DIALECTS_ZH",
     "ENTRY_POINT_GROUP",
     "GENDER",
     "NONVERBAL_TAGS",
+    "OPENAI_AUTO_VOICES",
+    "OPENAI_VOICE_PRESETS",
     "PINYIN_SPAN_RE",
     "PITCH",
     "STYLE",
@@ -65,6 +76,8 @@ __all__ = [
     "FakeTTSProvider",
     "OmniVoiceModelProtocol",
     "OmniVoiceProvider",
+    "OpenAICompatTTSProvider",
+    "ProviderCapabilities",
     "ProviderRegistry",
     "TTSProvider",
     "adapt_instruct_for_language",
@@ -73,6 +86,7 @@ __all__ = [
     "count_words",
     "derive_anchor_seed",
     "derive_turn_seed",
+    "get_provider_capabilities",
     "has_leading_cmu_bracket",
     "has_short_nonverbal_tag",
     "is_cjk_text",

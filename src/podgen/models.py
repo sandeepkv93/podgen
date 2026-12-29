@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,13 +18,16 @@ from podgen.exceptions import (
     VoiceValidationError,
 )
 
-VoiceMode = Literal["design", "clone", "profile", "auto"]
+if TYPE_CHECKING:
+    from podgen.audio.qc import AudioQCReport
+
+VoiceMode = Literal["design", "clone", "profile", "auto", "voice"]
 OnErrorPolicy = Literal["fail", "skip", "silence"]
 SfxMode = Literal["insert", "overlay"]
 SampleRateOption = Literal["auto", "24000", "44100", "48000"]
 ChannelsOption = Literal["auto", "mono", "stereo"]
 
-_VALID_VOICE_MODES: frozenset[str] = frozenset({"design", "clone", "profile", "auto"})
+_VALID_VOICE_MODES: frozenset[str] = frozenset({"design", "clone", "profile", "auto", "voice"})
 _VALID_PRESET_CATEGORIES: frozenset[str] = frozenset({"en", "neutral", "specialty"})
 _VALID_SFX_MODES: frozenset[str] = frozenset({"insert", "overlay"})
 _VALID_SEVERITIES: frozenset[str] = frozenset({"error", "warning", "info"})
@@ -101,6 +104,8 @@ class VoiceProfile:
     seed: int | None = None
     lock_voice: bool = True
     denoise: bool = True
+    voice_id: str | None = None
+    provider_options: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.mode not in _VALID_VOICE_MODES:
@@ -117,6 +122,53 @@ class VoiceProfile:
                 f"VoiceProfile 'denoise' must be a bool, got {self.denoise!r}."
             )
 
+        raw_opts: object = self.provider_options
+        if isinstance(raw_opts, Mapping):
+            normalized_items: list[tuple[str, str]] = []
+            for k, v in raw_opts.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise VoiceValidationError(
+                        "VoiceProfile 'provider_options' keys must be non-empty strings."
+                    )
+                if not isinstance(v, str):
+                    raise VoiceValidationError(
+                        f"VoiceProfile 'provider_options[{k!r}]' value must be a string, "
+                        f"got {type(v).__name__}."
+                    )
+                normalized_items.append((k.strip(), v))
+            object.__setattr__(self, "provider_options", tuple(sorted(normalized_items)))
+        elif isinstance(raw_opts, (tuple, list)):
+            normalized_items = []
+            seen_keys: set[str] = set()
+            for entry in raw_opts:
+                if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                    raise VoiceValidationError(
+                        "VoiceProfile 'provider_options' entries must be (key, value) string pairs."
+                    )
+                k, v = entry
+                if not isinstance(k, str) or not k.strip():
+                    raise VoiceValidationError(
+                        "VoiceProfile 'provider_options' keys must be non-empty strings."
+                    )
+                if not isinstance(v, str):
+                    raise VoiceValidationError(
+                        f"VoiceProfile 'provider_options[{k!r}]' value must be a string, "
+                        f"got {type(v).__name__}."
+                    )
+                k_clean = k.strip()
+                if k_clean in seen_keys:
+                    raise VoiceValidationError(
+                        f"Duplicate key {k_clean!r} in VoiceProfile 'provider_options'."
+                    )
+                seen_keys.add(k_clean)
+                normalized_items.append((k_clean, v))
+            object.__setattr__(self, "provider_options", tuple(sorted(normalized_items)))
+        else:
+            raise VoiceValidationError(
+                "VoiceProfile 'provider_options' must be a tuple of (str, str) pairs or a mapping, "
+                f"got {type(raw_opts).__name__}."
+            )
+
         if self.preset is not None:
             if not isinstance(self.preset, str) or not self.preset.strip():
                 raise VoiceValidationError("VoiceProfile 'preset' must be a non-empty string.")
@@ -129,11 +181,15 @@ class VoiceProfile:
                 or self.ref_audio is not None
                 or self.ref_text is not None
                 or self.profile_path is not None
+                or self.voice_id is not None
             ):
                 raise VoiceValidationError(
                     "VoiceProfile 'preset' cannot be combined with 'instruct', 'ref_audio', "
-                    "'ref_text', or 'profile_path'."
+                    "'ref_text', 'profile_path', or 'voice_id'."
                 )
+
+        if self.mode != "voice" and self.voice_id is not None:
+            raise VoiceValidationError(f"VoiceProfile mode={self.mode!r} forbids 'voice_id'.")
 
         if self.mode == "design":
             if self.ref_audio is not None or self.ref_text is not None:
@@ -189,6 +245,23 @@ class VoiceProfile:
             if self.ref_audio is not None or self.ref_text is not None or self.instruct is not None:
                 raise VoiceValidationError(
                     "VoiceProfile mode='profile' forbids 'ref_audio', 'ref_text', and 'instruct'."
+                )
+
+        elif self.mode == "voice":
+            if not isinstance(self.voice_id, str) or not self.voice_id.strip():
+                raise VoiceValidationError(
+                    "VoiceProfile mode='voice' requires a non-empty 'voice_id' string."
+                )
+            if (
+                self.instruct is not None
+                or self.preset is not None
+                or self.ref_audio is not None
+                or self.ref_text is not None
+                or self.profile_path is not None
+            ):
+                raise VoiceValidationError(
+                    "VoiceProfile mode='voice' forbids 'instruct', 'preset', 'ref_audio', "
+                    "'ref_text', and 'profile_path'."
                 )
 
         elif self.mode == "auto" and (
@@ -539,6 +612,12 @@ class ParsedScript:
         return tuple(dict.fromkeys(turn.speaker for turn in self.turns))
 
 
+def _json_float(value: float) -> float | None:
+    """Convert a float to a JSON-safe finite float, mapping NaN/Inf to None."""
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
 @dataclass(frozen=True)
 class ChapterMarker:
     """Timed chapter boundary in the final mastered podcast timeline."""
@@ -572,6 +651,15 @@ class ChapterMarker:
                 f"ChapterMarker 'end_s' ({self.end_s}) must be >= 'start_s' ({self.start_s})."
             )
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this chapter marker into a JSON-compatible dictionary."""
+        return {
+            "index": self.index,
+            "title": self.title,
+            "start_s": _json_float(self.start_s),
+            "end_s": _json_float(self.end_s),
+        }
+
 
 @dataclass(frozen=True)
 class ValidationIssue:
@@ -598,6 +686,16 @@ class ValidationIssue:
                 f"ValidationIssue 'line' must be a non-negative integer or None, got {self.line!r}."
             )
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this validation issue into a JSON-compatible dictionary."""
+        return {
+            "severity": self.severity,
+            "code": self.code,
+            "message": self.message,
+            "line": self.line,
+            "speaker": self.speaker,
+        }
+
 
 @dataclass(frozen=True)
 class ValidationReport:
@@ -619,6 +717,16 @@ class ValidationReport:
         """All warning-severity issues."""
         return tuple(issue for issue in self.issues if issue.severity == "warning")
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this validation report into a JSON-compatible dictionary."""
+        return {
+            "valid": self.valid,
+            "issues": [issue.to_dict() for issue in self.issues],
+            "speakers": list(self.speakers),
+            "turn_count": self.turn_count,
+            "chapter_count": self.chapter_count,
+        }
+
 
 @dataclass(frozen=True)
 class TurnError:
@@ -630,6 +738,16 @@ class TurnError:
     error_type: str
     message: str
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this turn error record into a JSON-compatible dictionary."""
+        return {
+            "turn_index": self.turn_index,
+            "line_no": self.line_no,
+            "speaker": self.speaker,
+            "error_type": self.error_type,
+            "message": self.message,
+        }
+
 
 @dataclass(frozen=True)
 class ProgressEvent:
@@ -640,8 +758,83 @@ class ProgressEvent:
     total: int
     message: str
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this progress event into a JSON-compatible dictionary."""
+        return {
+            "stage": self.stage,
+            "current": self.current,
+            "total": self.total,
+            "message": self.message,
+        }
+
 
 ProgressCallback = Callable[[ProgressEvent], None]
+
+
+@dataclass(frozen=True)
+class TurnTiming:
+    """Sample-accurate timing record for a single dialogue turn in the mastered timeline."""
+
+    turn_index: int
+    line_no: int
+    speaker: str
+    text: str
+    start_s: float
+    end_s: float
+    start_frame: int
+    end_frame: int
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.turn_index) or self.turn_index < 0:
+            raise ConfigurationError(
+                f"TurnTiming 'turn_index' must be a non-negative integer, got {self.turn_index!r}."
+            )
+        if not _is_strict_int(self.line_no) or self.line_no < 0:
+            raise ConfigurationError(
+                f"TurnTiming 'line_no' must be a non-negative integer, got {self.line_no!r}."
+            )
+        if not isinstance(self.speaker, str) or not self.speaker.strip():
+            raise ConfigurationError("TurnTiming 'speaker' must be a non-empty string.")
+        if not isinstance(self.text, str):
+            raise ConfigurationError(
+                f"TurnTiming 'text' must be a string, got {type(self.text).__name__}."
+            )
+        if not _is_real_number(self.start_s) or not math.isfinite(float(self.start_s)):
+            raise ConfigurationError(
+                f"TurnTiming 'start_s' must be a finite number, got {self.start_s!r}."
+            )
+        if not _is_real_number(self.end_s) or not math.isfinite(float(self.end_s)):
+            raise ConfigurationError(
+                f"TurnTiming 'end_s' must be a finite number, got {self.end_s!r}."
+            )
+        if float(self.start_s) < 0.0:
+            raise ConfigurationError(f"TurnTiming 'start_s' must be >= 0.0, got {self.start_s!r}.")
+        if float(self.end_s) < float(self.start_s):
+            raise ConfigurationError(
+                f"TurnTiming 'end_s' ({self.end_s}) must be >= 'start_s' ({self.start_s})."
+            )
+        if not _is_strict_int(self.start_frame) or self.start_frame < 0:
+            raise ConfigurationError(
+                f"TurnTiming 'start_frame' must be a non-negative integer, got {self.start_frame!r}."
+            )
+        if not _is_strict_int(self.end_frame) or self.end_frame < self.start_frame:
+            raise ConfigurationError(
+                f"TurnTiming 'end_frame' ({self.end_frame}) must be >= 'start_frame' "
+                f"({self.start_frame})."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this turn timing record into a JSON-compatible dictionary."""
+        return {
+            "turn_index": self.turn_index,
+            "line_no": self.line_no,
+            "speaker": self.speaker,
+            "text": self.text,
+            "start_s": _json_float(self.start_s),
+            "end_s": _json_float(self.end_s),
+            "start_frame": self.start_frame,
+            "end_frame": self.end_frame,
+        }
 
 
 @dataclass(frozen=True)
@@ -660,6 +853,144 @@ class PipelineResult:
     cache_hits: int
     cache_misses: int
     errors: tuple[TurnError, ...]
+    turns: tuple[TurnTiming, ...] = ()
+    transcript_files: dict[str, Path] = field(default_factory=dict)
+    show_notes_path: Path | None = None
+    qc_report: AudioQCReport | None = None
+    qc_report_path: Path | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this pipeline result into a JSON-compatible dictionary."""
+        return {
+            "output_path": str(self.output_path),
+            "duration_s": _json_float(self.duration_s),
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "integrated_lufs": _json_float(self.integrated_lufs),
+            "true_peak_dbtp": _json_float(self.true_peak_dbtp),
+            "chapters": [chapter.to_dict() for chapter in self.chapters],
+            "chapter_files": [str(path) for path in self.chapter_files],
+            "saved_voice_profiles": {
+                speaker: str(path) for speaker, path in self.saved_voice_profiles.items()
+            },
+            "cache_hits": self.cache_hits,
+            "cache_misses": self.cache_misses,
+            "errors": [err.to_dict() for err in self.errors],
+            "turns": [turn.to_dict() for turn in self.turns],
+            "transcript_files": {fmt: str(path) for fmt, path in self.transcript_files.items()},
+            "show_notes_path": (
+                str(self.show_notes_path) if self.show_notes_path is not None else None
+            ),
+            "qc_report": self.qc_report.to_dict() if self.qc_report is not None else None,
+            "qc_report_path": (
+                str(self.qc_report_path) if self.qc_report_path is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class SpeakerPlan:
+    """Planned voice resolution, anchor strategy, and prompt-cache state for one speaker."""
+
+    speaker: str
+    mode: VoiceMode
+    preset: str | None
+    voice_id: str | None
+    lock_voice: bool
+    prompt_key: str
+    prompt_cached: bool
+    anchor_tier: str | None
+    anchor_turn_index: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this speaker plan into a JSON-compatible dictionary."""
+        return {
+            "speaker": self.speaker,
+            "mode": self.mode,
+            "preset": self.preset,
+            "voice_id": self.voice_id,
+            "lock_voice": self.lock_voice,
+            "prompt_key": self.prompt_key,
+            "prompt_cached": self.prompt_cached,
+            "anchor_tier": self.anchor_tier,
+            "anchor_turn_index": self.anchor_turn_index,
+        }
+
+
+@dataclass(frozen=True)
+class TurnPlan:
+    """Planned synthesis parameters, cache status, and duration estimate for one dialogue turn."""
+
+    turn_index: int
+    line_no: int
+    speaker: str
+    text_preview: str
+    language: str | None
+    speed: float
+    turn_key: str
+    cached: bool
+    estimated_duration_s: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this turn plan into a JSON-compatible dictionary."""
+        return {
+            "turn_index": self.turn_index,
+            "line_no": self.line_no,
+            "speaker": self.speaker,
+            "text_preview": self.text_preview,
+            "language": self.language,
+            "speed": _json_float(self.speed),
+            "turn_key": self.turn_key,
+            "cached": self.cached,
+            "estimated_duration_s": _json_float(self.estimated_duration_s),
+        }
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Zero-model-load execution plan produced by PodcastPipeline.plan()."""
+
+    provider: str
+    model: str
+    device: str
+    dtype: str
+    output_path: Path | None
+    sample_rate: int
+    channels: int
+    target_lufs: float
+    use_cache: bool
+    cache_dir: Path
+    speakers: tuple[SpeakerPlan, ...]
+    turns: tuple[TurnPlan, ...]
+    cache_hits: int
+    cache_misses: int
+    estimated_duration_s: float
+    chapter_count: int
+    transcript_formats: tuple[str, ...]
+    warnings: tuple[ValidationIssue, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this execution plan into a JSON-compatible dictionary."""
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "device": self.device,
+            "dtype": self.dtype,
+            "output_path": str(self.output_path) if self.output_path is not None else None,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "target_lufs": _json_float(self.target_lufs),
+            "use_cache": self.use_cache,
+            "cache_dir": str(self.cache_dir),
+            "speakers": [speaker.to_dict() for speaker in self.speakers],
+            "turns": [turn.to_dict() for turn in self.turns],
+            "cache_hits": self.cache_hits,
+            "cache_misses": self.cache_misses,
+            "estimated_duration_s": _json_float(self.estimated_duration_s),
+            "chapter_count": self.chapter_count,
+            "transcript_formats": list(self.transcript_formats),
+            "warnings": [warning.to_dict() for warning in self.warnings],
+        }
 
 
 __all__ = [
@@ -667,6 +998,7 @@ __all__ = [
     "ChapterItem",
     "ChapterMarker",
     "EpisodeMetadata",
+    "ExecutionPlan",
     "OnErrorPolicy",
     "ParsedScript",
     "PauseItem",
@@ -678,9 +1010,12 @@ __all__ = [
     "ScriptTurn",
     "SfxItem",
     "SfxMode",
+    "SpeakerPlan",
     "SynthesisRequest",
     "SynthesizedAudio",
     "TurnError",
+    "TurnPlan",
+    "TurnTiming",
     "ValidationIssue",
     "ValidationReport",
     "VoiceHandle",

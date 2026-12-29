@@ -12,8 +12,9 @@ import random
 import sys
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -34,6 +35,7 @@ from podgen.models import (
     VoicePreset,
     VoiceProfile,
 )
+from podgen.tts.base import ProviderCapabilities
 from podgen.tts.text_guard import (
     CALIBRATION_PHRASES,
     chunk_long_text,
@@ -236,7 +238,10 @@ def _coerce_waveform_1d(raw: Any) -> NDArray[np.float32]:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def _call_with_matching_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+_T = TypeVar("_T")
+
+
+def _call_with_matching_kwargs(fn: Callable[..., _T], kwargs: dict[str, Any]) -> _T:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -319,6 +324,37 @@ class OmniVoiceProvider:
             and importlib.util.find_spec("torch") is not None
         )
 
+    @classmethod
+    def capabilities(cls) -> ProviderCapabilities:
+        """Declare OmniVoice capabilities and upstream CC-BY-NC-4.0 license metadata."""
+        return ProviderCapabilities(
+            commercial_safe=False,
+            license_spdx="CC-BY-NC-4.0",
+            supported_modes=frozenset({"design", "clone", "profile", "auto"}),
+            supports_voice_profiles=True,
+            supports_nonverbal_tags=True,
+            supports_phonemes=True,
+            supports_concurrent_synthesis=False,
+            prompt_extension=".pt",
+        )
+
+    def validate_profile(self, profile: VoiceProfile) -> VoiceProfile:
+        """Validate voice mode, preset membership, and OmniVoice closed-vocabulary instruct."""
+        if not isinstance(profile, VoiceProfile):
+            raise VoiceValidationError(
+                f"Expected VoiceProfile instance, got {type(profile).__name__}."
+            )
+        caps = self.capabilities()
+        if profile.mode not in caps.supported_modes:
+            raise VoiceValidationError(
+                f"Provider '{self.name}' does not support voice mode {profile.mode!r}; "
+                f"supported modes: {', '.join(sorted(caps.supported_modes))}."
+            )
+        canonical = self._resolve_profile_instruct(profile)
+        if profile.instruct is not None and canonical is not None and canonical != profile.instruct:
+            return replace(profile, instruct=canonical)
+        return profile
+
     def __enter__(self) -> OmniVoiceProvider:
         return self
 
@@ -375,9 +411,6 @@ class OmniVoiceProvider:
         if self._model is not None:
             return self._model
 
-        if self._normalize_text:
-            _check_tn_available(None)
-
         if self._model_loader is not None:
             if self._device != "auto":
                 resolve_device_and_dtype(self._device, self._dtype)
@@ -388,10 +421,11 @@ class OmniVoiceProvider:
                 "asr_model": self._asr_model,
                 "asr_device": self._asr_device,
             }
-            self._model = _call_with_matching_kwargs(self._model_loader, loader_kwargs)
-            dev = getattr(self._model, "device", None)
+            loaded_model = _call_with_matching_kwargs(self._model_loader, loader_kwargs)
+            self._model = loaded_model
+            dev = getattr(loaded_model, "device", None)
             self._resolved_device = str(dev) if dev is not None else self._device
-            return self._model
+            return loaded_model
 
         if not self.is_available():
             raise MissingDependencyError(
@@ -503,7 +537,8 @@ class OmniVoiceProvider:
                 f"Expected VoiceProfile instance, got {type(profile).__name__}."
             )
 
-        # Pre-load closed-vocabulary and preset validation before touching weights.
+        # Pre-load mode, closed-vocabulary, and preset validation before touching weights.
+        self.validate_profile(profile)
         canonical_instruct = self._resolve_profile_instruct(profile)
 
         if profile.mode == "profile":
@@ -699,7 +734,8 @@ class OmniVoiceProvider:
         if request.normalize_text:
             _check_tn_available(request.language)
 
-        # Pre-load validation of closed-vocabulary instruct / preset.
+        # Pre-load validation of mode, closed-vocabulary instruct / preset.
+        self.validate_profile(request.profile)
         base_instruct = self._resolve_profile_instruct(request.profile)
 
         if has_short_nonverbal_tag(request.text):

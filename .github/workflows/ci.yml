@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - feat/omnivoice-v2-revamp
   pull_request:
     branches:
       - main

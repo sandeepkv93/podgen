@@ -985,3 +985,574 @@ def test_voice_profile_seed_drives_anchor_and_turn_seeds_and_invalidates_both_ca
     assert synth_by_spk_4["Ben"]["seed"] == derive_turn_seed(
         555, "Ben", "Follow up turn from Ben.", 0
     )
+
+
+def test_validation_error_classification_by_structured_issue(tmp_path: Path) -> None:
+    # A missing music file whose filename contains "voice" must raise ScriptParseError, not VoiceValidationError.
+    music_script = tmp_path / "music_voice_name.txt"
+    music_script.write_text(
+        "Intro Music: voice_over_intro.wav\n\nAlex: Hello from the show.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(podgen.ScriptParseError, match="intro_music"):
+        PodcastPipeline(FakeTTSProvider()).run(
+            music_script,
+            PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True),
+        )
+
+    # A script with NO_TURNS and an unrelated missing voice asset still raises ScriptParseError for NO_TURNS.
+    empty_script = tmp_path / "empty_with_voice.md"
+    empty_script.write_text(
+        "---\n"
+        "voices:\n"
+        "  Alex:\n"
+        "    mode: profile\n"
+        "    profile_path: missing_alex.pt\n"
+        "---\n"
+        "@chapter Empty\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(podgen.ScriptParseError, match="no dialogue turns"):
+        PodcastPipeline(FakeTTSProvider()).run(
+            empty_script,
+            PipelineConfig(output_path=tmp_path / "out2.wav", no_cache=True),
+        )
+
+    # Missing speaker reference audio raises VoiceValidationError.
+    voice_script = tmp_path / "missing_ref.md"
+    voice_script.write_text(
+        "---\n"
+        "voices:\n"
+        "  Alex:\n"
+        "    mode: clone\n"
+        "    ref_audio: missing_ref.wav\n"
+        "---\n"
+        "Alex: Hello world.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(podgen.VoiceValidationError, match="reference audio"):
+        PodcastPipeline(FakeTTSProvider()).run(
+            voice_script,
+            PipelineConfig(output_path=tmp_path / "out3.wav", no_cache=True),
+        )
+
+
+def test_pipeline_transcripts_show_notes_and_cache_hit_timing_parity(tmp_path: Path) -> None:
+    import json as json_mod
+
+    intro_wav = tmp_path / "intro.wav"
+    sr = 24000
+    t = np.arange(sr * 3, dtype=np.float64) / float(sr)
+    sf.write(intro_wav, (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32), sr)
+
+    script = tmp_path / "ep.md"
+    script.write_text(
+        "---\n"
+        "title: Transcript Pipeline Episode\n"
+        "show: PodGen Radio\n"
+        "author: Studio Host\n"
+        "date: 2026-12-29\n"
+        "description: Verifying sample-accurate transcripts and show notes.\n"
+        f"intro_music: {intro_wav.name}\n"
+        "---\n"
+        "@chapter Welcome\n"
+        "Alex: Hello everyone and welcome [B EY1 S] to the show today!\n"
+        "@pause 0.5s\n"
+        "@chapter Deep Dive\n"
+        "Ben: Glad to be here [laughter] discussing sample accurate audio timelines.\n",
+        encoding="utf-8",
+    )
+
+    cache_dir = tmp_path / ".cache"
+    out_wav = tmp_path / "episode.wav"
+    notes_md = tmp_path / "episode_notes.md"
+
+    res1 = PodcastPipeline(FakeTTSProvider()).run(
+        script,
+        PipelineConfig(
+            output_path=out_wav,
+            cache_dir=cache_dir,
+            transcript_formats=("vtt", "srt", "json", "md"),
+            show_notes_path=notes_md,
+        ),
+    )
+
+    assert len(res1.turns) == 2
+    assert res1.turns[0].turn_index == 0
+    assert res1.turns[1].turn_index == 1
+    # Intro music shifts turn 0 start past 0.0s.
+    assert res1.turns[0].start_s > 0.5
+    assert res1.turns[1].start_frame > res1.turns[0].end_frame
+    assert set(res1.transcript_files.keys()) == {"vtt", "srt", "json", "md"}
+    for path in res1.transcript_files.values():
+        assert path.is_file()
+    assert res1.show_notes_path == notes_md
+    assert notes_md.is_file()
+
+    vtt_text = res1.transcript_files["vtt"].read_text(encoding="utf-8")
+    assert vtt_text.startswith("WEBVTT\n\n")
+    assert "<v Alex>Hello everyone and welcome to the show today!" in vtt_text
+    assert "[B EY1 S]" not in vtt_text
+    assert "[laughter]" not in vtt_text
+
+    json_payload = json_mod.loads(res1.transcript_files["json"].read_text(encoding="utf-8"))
+    assert json_payload["version"] == "1.0.0"
+    assert len(json_payload["segments"]) == 2
+    assert json_payload["segments"][0]["speaker"] == "Alex"
+    assert abs(json_payload["segments"][0]["startTime"] - res1.turns[0].start_s) <= 0.002
+
+    md_text = res1.transcript_files["md"].read_text(encoding="utf-8")
+    assert "## Welcome" in md_text
+    assert "## Deep Dive" in md_text
+
+    notes_text = notes_md.read_text(encoding="utf-8")
+    assert "# Transcript Pipeline Episode" in notes_text
+    assert "## Cast\n\n- Alex\n- Ben" in notes_text
+    assert "Welcome" in notes_text
+    assert "Deep Dive" in notes_text
+
+    # Second run from 100% cache produces identical turn timings.
+    p2 = FakeTTSProvider()
+    res2 = PodcastPipeline(p2).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "episode_cached.wav",
+            cache_dir=cache_dir,
+            transcript_formats=("vtt",),
+        ),
+    )
+    assert res2.cache_hits == 2
+    assert res2.cache_misses == 0
+    assert res2.turns == res1.turns
+
+
+def test_pipeline_invalid_transcript_format_fails_before_synthesis(tmp_path: Path) -> None:
+    script = tmp_path / "s.txt"
+    script.write_text("Alex: This turn should never be synthesized.\n", encoding="utf-8")
+    provider = FakeTTSProvider()
+    with pytest.raises(podgen.ConfigurationError, match="Unsupported transcript format"):
+        PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "out.wav",
+                no_cache=True,
+                transcript_formats=("vtt", "docx"),
+            ),
+        )
+    assert len(provider.prepare_voice_calls) == 0
+    assert len(provider.synthesize_calls) == 0
+
+
+def test_pipeline_on_error_skip_and_silence_turn_timing_alignment(tmp_path: Path) -> None:
+    script = tmp_path / "err.txt"
+    script.write_text(
+        "Alex: First turn succeeds cleanly.\n"
+        "Ben: Second turn fails during synthesis.\n"
+        "Alex: Third turn also succeeds cleanly.\n",
+        encoding="utf-8",
+    )
+
+    # Under on_error='skip': turn 1 omitted; turn 2 keeps turn_index=2.
+    dbl_skip = _ConfigurableTestDouble(fail_indices={1})
+    res_skip = PodcastPipeline(dbl_skip).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "skip.wav",
+            no_cache=True,
+            on_error="skip",
+            transcript_formats=("json",),
+        ),
+    )
+    assert [t.turn_index for t in res_skip.turns] == [0, 2]
+    assert len(res_skip.errors) == 1
+
+    # Under on_error='silence': turn 1 excluded from turns, but 2.0s placeholder shifts turn 2 later.
+    dbl_sil = _ConfigurableTestDouble(fail_indices={1})
+    res_sil = PodcastPipeline(dbl_sil).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "sil.wav",
+            no_cache=True,
+            on_error="silence",
+            transcript_formats=("json",),
+        ),
+    )
+    assert [t.turn_index for t in res_sil.turns] == [0, 2]
+    assert (res_sil.turns[1].start_s - res_skip.turns[1].start_s) >= 2.0
+
+
+class _ForbidCreateRegistry(ProviderRegistry):
+    """ProviderRegistry whose create() raises AssertionError to prove zero provider loads."""
+
+    def create(self, name: str, **kwargs: Any) -> TTSProvider:
+        raise AssertionError(f"plan() must never instantiate provider '{name}' (kwargs={kwargs})")
+
+
+def test_pipeline_plan_zero_provider_load_cache_accuracy_and_anchor_reporting(
+    tmp_path: Path,
+) -> None:
+    script = _make_7_turn_script(tmp_path)
+    cache_dir = tmp_path / ".podgen_cache"
+    no_create_registry = _ForbidCreateRegistry(load_entry_points=False)
+
+    # Cold cache plan: 0 hits, 7 misses, Turn-1 tier1 anchors reported, 0 provider instantiations.
+    plan_cold = PodcastPipeline(registry=no_create_registry).plan(
+        script,
+        PipelineConfig(
+            provider="fake",
+            cache_dir=cache_dir,
+            transcript_formats=("vtt", "srt"),
+        ),
+    )
+    assert plan_cold.provider == "fake"
+    assert plan_cold.output_path is None
+    assert plan_cold.sample_rate == 24000
+    assert plan_cold.channels == 1
+    assert plan_cold.target_lufs == -19.0
+    assert plan_cold.cache_hits == 0
+    assert plan_cold.cache_misses == 7
+    assert plan_cold.chapter_count == 1
+    assert plan_cold.transcript_formats == ("vtt", "srt")
+    assert plan_cold.estimated_duration_s > 0.0
+    assert len(plan_cold.speakers) == 2
+    assert len(plan_cold.turns) == 7
+
+    alex_plan, ben_plan = plan_cold.speakers
+    assert alex_plan.speaker == "Alex"
+    assert alex_plan.mode == "design"
+    assert alex_plan.preset == "host_male"
+    assert alex_plan.lock_voice is True
+    assert alex_plan.prompt_cached is False
+    assert alex_plan.anchor_tier == "tier1"
+    assert alex_plan.anchor_turn_index == 0
+
+    assert ben_plan.speaker == "Ben"
+    assert ben_plan.mode == "design"
+    assert ben_plan.preset == "cohost_female"
+    assert ben_plan.prompt_cached is False
+    assert ben_plan.anchor_tier == "tier1"
+    assert ben_plan.anchor_turn_index == 1
+
+    # Also verify zero provider instantiation for omnivoice and openai providers.
+    plan_omni = PodcastPipeline(registry=no_create_registry).plan(
+        script,
+        PipelineConfig(provider="omnivoice", cache_dir=cache_dir),
+    )
+    assert plan_omni.provider == "omnivoice"
+    plan_openai = PodcastPipeline(registry=no_create_registry).plan(
+        script,
+        PipelineConfig(provider="openai", cache_dir=cache_dir),
+    )
+    assert plan_openai.provider == "openai"
+    assert all(spk.anchor_tier is None for spk in plan_openai.speakers)
+
+    # Populate cache via real run(), then plan() must report 7/7 hits + both prompts cached.
+    res = PodcastPipeline().run(
+        script,
+        PipelineConfig(
+            provider="fake",
+            output_path=tmp_path / "ep.wav",
+            cache_dir=cache_dir,
+        ),
+    )
+    assert res.cache_hits == 0
+    assert res.cache_misses == 7
+
+    plan_warm = PodcastPipeline(registry=no_create_registry).plan(
+        script,
+        PipelineConfig(provider="fake", cache_dir=cache_dir),
+        output_path=tmp_path / "ep.wav",
+    )
+    assert plan_warm.cache_hits == 7
+    assert plan_warm.cache_misses == 0
+    assert all(spk.prompt_cached for spk in plan_warm.speakers)
+    assert all(turn.cached for turn in plan_warm.turns)
+    # Cached duration estimate closely tracks actual mixed duration.
+    assert abs(plan_warm.estimated_duration_s - res.duration_s) < 0.25
+
+    # Edit turn 7: plan() must predict exact 6 hits + 1 miss matching run().
+    edited_script = _make_7_turn_script(
+        tmp_path, turn7_text="Brand new seventh turn closing remark."
+    )
+    plan_partial = PodcastPipeline(registry=no_create_registry).plan(
+        edited_script,
+        PipelineConfig(provider="fake", cache_dir=cache_dir),
+    )
+    assert plan_partial.cache_hits == 6
+    assert plan_partial.cache_misses == 1
+    assert [t.cached for t in plan_partial.turns] == [True, True, True, True, True, True, False]
+    assert all(spk.prompt_cached for spk in plan_partial.speakers)
+
+
+def test_pipeline_plan_probes_asset_headers_and_handles_non_soundfile_gracefully(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intro_wav = tmp_path / "intro_48k_stereo.wav"
+    t = np.arange(48000, dtype=np.float64) / 48000.0
+    tone = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    stereo = np.column_stack([tone, tone])
+    sf.write(str(intro_wav), stereo, 48000)
+
+    script = tmp_path / "ep_music.md"
+    script.write_text(
+        f"---\nintro_music: {intro_wav.name}\n---\n"
+        "Alex: Planning with a stereo 48kHz intro track.\n",
+        encoding="utf-8",
+    )
+
+    # Prove load_audio is NEVER called during plan() (only soundfile.info()).
+    import podgen.pipeline as pipeline_mod
+
+    def _forbid_load_audio(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("plan() must not decode full waveforms via load_audio()")
+
+    monkeypatch.setattr(pipeline_mod, "load_audio", _forbid_load_audio)
+
+    plan = PodcastPipeline(registry=_ForbidCreateRegistry(load_entry_points=False)).plan(
+        script,
+        PipelineConfig(provider="fake", no_cache=True),
+    )
+    assert plan.sample_rate == 48000
+    assert plan.channels == 2
+    assert plan.target_lufs == -16.0
+
+    # Non-soundfile format (e.g. .mp3 bytes) falls back gracefully without crashing.
+    fake_mp3 = tmp_path / "theme.mp3"
+    fake_mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00dummy-mp3-payload")
+    script_mp3 = tmp_path / "ep_mp3.md"
+    script_mp3.write_text(
+        f"---\nintro_music: {fake_mp3.name}\n---\n"
+        "Alex: Planning with an MP3 intro asset falls back cleanly.\n",
+        encoding="utf-8",
+    )
+    plan_mp3 = PodcastPipeline(registry=_ForbidCreateRegistry(load_entry_points=False)).plan(
+        script_mp3,
+        PipelineConfig(provider="fake", no_cache=True),
+    )
+    assert plan_mp3.sample_rate == 44100
+    assert plan_mp3.channels == 1
+    assert plan_mp3.target_lufs == -19.0
+
+
+class _DroneRetryTestDouble(_ConfigurableTestDouble):
+    """Emits a synthetic 45 Hz drone for the first ``drone_attempts`` calls, then clean speech."""
+
+    def __init__(self, *, drone_attempts: int = 1) -> None:
+        super().__init__()
+        self._drone_attempts = drone_attempts
+
+    def synthesize(
+        self,
+        request: SynthesisRequest,
+        voice_handle: VoiceHandle | None = None,
+    ) -> SynthesizedAudio:
+        _ = voice_handle
+        idx = self.call_idx
+        self.call_idx += 1
+        self.synth_requests.append(request)
+        sr = 24000
+        t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+        if idx < self._drone_attempts:
+            # 45 Hz sub-65 Hz drone triggers LOW_FREQ_DRONE anomaly.
+            samples = (0.25 * np.sin(2.0 * np.pi * 45.0 * t)).astype(np.float32)
+        else:
+            # Clean speech-band multi-harmonic tone.
+            samples = (
+                0.18 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(2.0 * np.pi * 660.0 * t)
+            ).astype(np.float32)
+        return SynthesizedAudio(samples=samples, sample_rate=sr)
+
+
+def test_pipeline_anomaly_guard_retries_with_attempt_seed_and_caches_only_clean_take(
+    tmp_path: Path,
+) -> None:
+    from podgen.audio.qc import inspect_turn_audio
+
+    script = tmp_path / "drone.txt"
+    turn_text = "Testing pre cache anomaly detection and retry behavior."
+    script.write_text(f"Alex: {turn_text}\n", encoding="utf-8")
+
+    cache_dir = tmp_path / ".podgen_cache"
+    provider = _DroneRetryTestDouble(drone_attempts=1)
+    res = PodcastPipeline(provider).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "recovered.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            qc_retry_attempts=2,
+        ),
+    )
+    assert res.output_path.is_file()
+    assert res.qc_report is not None
+    assert res.qc_report.passed is True
+    assert len(provider.synth_requests) == 2
+    assert provider.synth_requests[0].seed == derive_turn_seed(42, "Alex", turn_text, 0, attempt=0)
+    assert provider.synth_requests[1].seed == derive_turn_seed(42, "Alex", turn_text, 0, attempt=1)
+
+    # Verify the cached turn WAV is the clean retry (0 anomalies), NOT the attempt-0 drone.
+    cached_wavs = list((cache_dir / "turns").glob("*.wav"))
+    assert len(cached_wavs) == 1
+    cached_buf = load_audio(cached_wavs[0])
+    assert inspect_turn_audio(cached_buf, turn_text) == ()
+
+    # Re-run hits 100% cache with 0 synthesis calls.
+    provider2 = _DroneRetryTestDouble(drone_attempts=99)
+    res2 = PodcastPipeline(provider2).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "recovered_cached.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            qc_retry_attempts=2,
+        ),
+    )
+    assert res2.cache_hits == 1
+    assert res2.cache_misses == 0
+    assert len(provider2.synth_requests) == 0
+
+
+def test_pipeline_qc_strict_rejects_unresolved_drone_without_caching(tmp_path: Path) -> None:
+    script = tmp_path / "strict_drone.txt"
+    script.write_text(
+        "Alex: Persistent low frequency drone turn that fails strict check.\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".podgen_cache"
+    provider = _DroneRetryTestDouble(drone_attempts=99)
+
+    with pytest.raises(TTSSynthesisError, match="LOW_FREQ_DRONE"):
+        PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "strict_out.wav",
+                cache_dir=cache_dir,
+                seed=7,
+                qc_retry_attempts=1,
+                qc_strict=True,
+                on_error="fail",
+            ),
+        )
+
+    assert len(provider.synth_requests) == 2  # attempt 0 + 1 retry
+    assert not list((cache_dir / "turns").glob("*.wav"))
+
+    # Under on_error='skip', a second healthy speaker succeeds while the drone turn is rejected uncached.
+    two_turn = tmp_path / "strict_two.txt"
+    two_turn.write_text(
+        "Alex: Persistent low frequency drone turn that fails strict check.\n"
+        "Ben: Clean turn from Ben that passes anomaly inspection.\n",
+        encoding="utf-8",
+    )
+    cache_dir2 = tmp_path / ".podgen_cache_skip"
+    # First 2 calls (Alex attempt 0 + retry 1) are drones; 3rd call (Ben) is clean.
+    provider_skip = _DroneRetryTestDouble(drone_attempts=2)
+    res_skip = PodcastPipeline(provider_skip).run(
+        two_turn,
+        PipelineConfig(
+            output_path=tmp_path / "strict_skip.wav",
+            cache_dir=cache_dir2,
+            seed=7,
+            qc_retry_attempts=1,
+            qc_strict=True,
+            on_error="skip",
+        ),
+    )
+    assert len(res_skip.errors) == 1
+    assert res_skip.errors[0].speaker == "Alex"
+    assert "LOW_FREQ_DRONE" in res_skip.errors[0].message
+    # Only Ben's clean turn was cached.
+    assert len(list((cache_dir2 / "turns").glob("*.wav"))) == 1
+
+
+def test_pipeline_qc_report_json_export_validation_and_strict_broadcast_failure(
+    tmp_path: Path,
+) -> None:
+    import json as json_mod
+
+    # Public API exports check for Spec 4 symbols.
+    for attr in (
+        "LoudnessMetrics",
+        "measure_ebu_r128_metrics",
+        "LimiterStats",
+        "limit_true_peak_with_stats",
+        "master_audio_with_stats",
+        "QCProfile",
+        "QC_PROFILES",
+        "TurnAnomaly",
+        "QCCheckResult",
+        "AudioQCReport",
+        "inspect_turn_audio",
+        "evaluate_qc",
+    ):
+        assert hasattr(podgen, attr)
+        assert attr in podgen.__all__
+
+    script = tmp_path / "qc_ep.txt"
+    script.write_text(
+        "Alex: Welcome back to today's broadcast quality test episode.\n"
+        "Ben: Checking EBU R128 loudness metrics and JSON report generation.\n",
+        encoding="utf-8",
+    )
+
+    # Pre-synthesis validation catches negative qc_retry_attempts and unknown qc_profile.
+    p_unused = FakeTTSProvider()
+    with pytest.raises(podgen.ConfigurationError, match="qc_retry_attempts"):
+        PodcastPipeline(p_unused).run(
+            script,
+            PipelineConfig(output_path=tmp_path / "x.wav", no_cache=True, qc_retry_attempts=-1),
+        )
+    with pytest.raises(podgen.ConfigurationError, match="Unknown QC profile"):
+        PodcastPipeline(p_unused).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "x.wav", no_cache=True, qc_profile="invalid_profile"
+            ),
+        )
+    assert len(p_unused.prepare_voice_calls) == 0
+
+    # Normal run writes qc_report_path JSON and populates result.qc_report + to_dict().
+    qc_json = tmp_path / "reports" / "episode_qc.json"
+    res = PodcastPipeline(FakeTTSProvider()).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "qc_ep.wav",
+            no_cache=True,
+            qc_profile="mono_speech",
+            qc_report_path=qc_json,
+        ),
+    )
+    assert res.qc_report is not None
+    assert res.qc_report.profile == "mono_speech"
+    assert res.qc_report.passed is True
+    assert res.qc_report_path == qc_json
+    assert qc_json.is_file()
+
+    disk_report = json_mod.loads(qc_json.read_text(encoding="utf-8"))
+    assert disk_report["profile"] == "mono_speech"
+    assert disk_report["passed"] is True
+    assert "integrated_lufs" in disk_report["metrics"]
+    assert "Alex" in disk_report["speaker_lufs"]
+    assert "Ben" in disk_report["speaker_lufs"]
+
+    res_dict = res.to_dict()
+    assert res_dict["qc_report"] == disk_report
+    assert res_dict["qc_report_path"] == str(qc_json)
+
+    # Strict broadcast QC failure raises AudioProcessingError when profile target mismatches mix LUFS.
+    strict_report = tmp_path / "reports" / "failed_qc.json"
+    with pytest.raises(podgen.AudioProcessingError, match="Broadcast QC failed"):
+        PodcastPipeline(FakeTTSProvider()).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "strict_fail.wav",
+                no_cache=True,
+                target_lufs=-19.0,
+                qc_profile="ebu_r128",
+                qc_report_path=strict_report,
+                qc_strict=True,
+            ),
+        )
+    assert strict_report.is_file()
+    assert json_mod.loads(strict_report.read_text(encoding="utf-8"))["passed"] is False
+    assert not (tmp_path / "strict_fail.wav").exists()

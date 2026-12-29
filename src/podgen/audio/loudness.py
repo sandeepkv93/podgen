@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,6 +17,38 @@ MONO_TO_STEREO_LUFS_DELTA: float = 10.0 * math.log10(2.0)
 
 _MIN_K_WEIGHTING_SR: int = 3365
 _ABSOLUTE_GATE_LKFS: float = -70.0
+_LRA_RELATIVE_GATE_LU: float = 20.0
+_DSP_CHUNK_FRAMES: int = 262_144
+_RESAMPLE_4X_PAD: int = 64
+
+
+def _json_safe_float(value: float) -> float | None:
+    return float(value) if math.isfinite(value) else None
+
+
+@dataclass(frozen=True)
+class LoudnessMetrics:
+    """Comprehensive ITU-R BS.1770-4 / EBU R128 loudness and signal statistics."""
+
+    integrated_lufs: float
+    loudness_range_lu: float
+    max_short_term_lufs: float
+    max_momentary_lufs: float
+    true_peak_dbtp: float
+    dc_offset: float
+    crest_factor_db: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary representation (non-finite floats -> None)."""
+        return {
+            "integrated_lufs": _json_safe_float(self.integrated_lufs),
+            "loudness_range_lu": _json_safe_float(self.loudness_range_lu),
+            "max_short_term_lufs": _json_safe_float(self.max_short_term_lufs),
+            "max_momentary_lufs": _json_safe_float(self.max_momentary_lufs),
+            "true_peak_dbtp": _json_safe_float(self.true_peak_dbtp),
+            "dc_offset": _json_safe_float(self.dc_offset),
+            "crest_factor_db": _json_safe_float(self.crest_factor_db),
+        }
 
 
 def k_weighting_sos(sample_rate: int) -> NDArray[np.float64]:
@@ -61,42 +95,61 @@ def k_weighting_sos(sample_rate: int) -> NDArray[np.float64]:
     )
 
 
-def measure_integrated_lufs(buf: AudioBuffer) -> float:
-    """Measure ITU-R BS.1770-4 integrated loudness in LUFS.
-
-    Includes an ungated single-block fallback for clips shorter than 400 ms and
-    returns ``-math.inf`` for silent or ``<= -70.0 LKFS`` signals.
-    """
-    if not isinstance(buf, AudioBuffer):
-        raise AudioProcessingError(
-            f"measure_integrated_lufs expects an AudioBuffer, got {type(buf).__name__}."
+def _peak_4x_per_frame(samples: NDArray[np.float32]) -> NDArray[np.float64]:
+    """Compute per-frame maximum absolute 4x oversampled amplitude using bounded memory."""
+    n, ch = int(samples.shape[0]), int(samples.shape[1])
+    if n <= _DSP_CHUNK_FRAMES:
+        upsampled_raw = resample_poly(samples.astype(np.float64), 4, 1, axis=0)
+        upsampled = np.asarray(upsampled_raw, dtype=np.float64)
+        expected_4x = 4 * n
+        if upsampled.shape[0] < expected_4x:
+            upsampled = np.pad(
+                upsampled, ((0, expected_4x - upsampled.shape[0]), (0, 0)), mode="edge"
+            )
+        elif upsampled.shape[0] > expected_4x:
+            upsampled = upsampled[:expected_4x, :]
+        return np.asarray(
+            np.max(np.abs(upsampled.reshape(n, 4, ch)), axis=(1, 2)), dtype=np.float64
         )
-    if buf.is_silent:
-        return -math.inf
 
+    peak_4x = np.empty(n, dtype=np.float64)
+    for start in range(0, n, _DSP_CHUNK_FRAMES):
+        end = min(n, start + _DSP_CHUNK_FRAMES)
+        chunk_len = end - start
+        lo = max(0, start - _RESAMPLE_4X_PAD)
+        hi = min(n, end + _RESAMPLE_4X_PAD)
+        up_raw = resample_poly(samples[lo:hi].astype(np.float64), 4, 1, axis=0)
+        up = np.asarray(up_raw, dtype=np.float64)
+        trim_l = 4 * (start - lo)
+        trim_r = trim_l + 4 * chunk_len
+        if up.shape[0] < trim_r:
+            up = np.pad(up, ((0, trim_r - up.shape[0]), (0, 0)), mode="edge")
+        valid = up[trim_l:trim_r, :]
+        peak_4x[start:end] = np.max(np.abs(valid.reshape(chunk_len, 4, ch)), axis=(1, 2))
+    return peak_4x
+
+
+def _k_weighted_sq_sum(buf: AudioBuffer) -> NDArray[np.float64]:
+    """Compute per-frame channel-summed squared K-weighted signal in bounded memory."""
     sos = k_weighting_sos(buf.sample_rate)
-    filtered_raw = sosfilt(sos, buf.samples.astype(np.float64), axis=0)
-    filtered = np.asarray(filtered_raw, dtype=np.float64)
     # Channel weights G_c = 1.0 for both mono (C=1) and stereo (C=2).
-    sq_sum: NDArray[np.float64] = np.sum(filtered * filtered, axis=1)
+    if buf.num_frames <= _DSP_CHUNK_FRAMES:
+        filtered_raw = sosfilt(sos, buf.samples.astype(np.float64), axis=0)
+        filtered = np.asarray(filtered_raw, dtype=np.float64)
+        return np.asarray(np.sum(filtered * filtered, axis=1), dtype=np.float64)
 
-    block_frames = round(0.4 * buf.sample_rate)
-    hop_frames = max(1, round(0.1 * buf.sample_rate))
+    sq_sum = np.empty(buf.num_frames, dtype=np.float64)
+    zi = np.zeros((sos.shape[0], 2, buf.num_channels), dtype=np.float64)
+    for start in range(0, buf.num_frames, _DSP_CHUNK_FRAMES):
+        end = min(buf.num_frames, start + _DSP_CHUNK_FRAMES)
+        filt_chunk, zi = sosfilt(sos, buf.samples[start:end].astype(np.float64), axis=0, zi=zi)
+        filt_arr = np.asarray(filt_chunk, dtype=np.float64)
+        sq_sum[start:end] = np.sum(filt_arr * filt_arr, axis=1)
+    return sq_sum
 
-    if buf.num_frames < block_frames:
-        z_single = float(np.mean(sq_sum))
-        if z_single <= 0.0:
-            return -math.inf
-        lufs_single = -0.691 + 10.0 * math.log10(z_single)
-        return -math.inf if lufs_single <= _ABSOLUTE_GATE_LKFS else lufs_single
 
-    csum = np.empty(buf.num_frames + 1, dtype=np.float64)
-    csum[0] = 0.0
-    np.cumsum(sq_sum, dtype=np.float64, out=csum[1:])
-
-    starts = np.arange(0, buf.num_frames - block_frames + 1, hop_frames)
-    z_blocks = (csum[starts + block_frames] - csum[starts]) / float(block_frames)
-
+def _integrated_lufs_from_blocks(z_blocks: NDArray[np.float64]) -> float:
+    """Apply BS.1770-4 absolute (-70 LKFS) and relative (-10 LU) gating to 400 ms block powers."""
     abs_thresh_z = 10.0 ** ((_ABSOLUTE_GATE_LKFS + 0.691) / 10.0)
     mask_abs = z_blocks > abs_thresh_z
     if not bool(np.any(mask_abs)):
@@ -117,6 +170,162 @@ def measure_integrated_lufs(buf: AudioBuffer) -> float:
     return -math.inf if result <= _ABSOLUTE_GATE_LKFS else result
 
 
+def _measure_dc_offset(buf: AudioBuffer) -> float:
+    """Return maximum absolute per-channel DC offset in bounded memory."""
+    if buf.num_frames == 0:
+        return 0.0
+    if buf.num_frames <= _DSP_CHUNK_FRAMES:
+        return float(np.max(np.abs(np.mean(buf.samples.astype(np.float64), axis=0))))
+    ch_sum = np.zeros(buf.num_channels, dtype=np.float64)
+    for start in range(0, buf.num_frames, _DSP_CHUNK_FRAMES):
+        end = min(buf.num_frames, start + _DSP_CHUNK_FRAMES)
+        ch_sum += np.sum(buf.samples[start:end].astype(np.float64), axis=0)
+    return float(np.max(np.abs(ch_sum / float(buf.num_frames))))
+
+
+def measure_integrated_lufs(buf: AudioBuffer) -> float:
+    """Measure ITU-R BS.1770-4 integrated loudness in LUFS.
+
+    Includes an ungated single-block fallback for clips shorter than 400 ms and
+    returns ``-math.inf`` for silent or ``<= -70.0 LKFS`` signals.
+    """
+    if not isinstance(buf, AudioBuffer):
+        raise AudioProcessingError(
+            f"measure_integrated_lufs expects an AudioBuffer, got {type(buf).__name__}."
+        )
+    if buf.is_silent:
+        return -math.inf
+
+    sq_sum = _k_weighted_sq_sum(buf)
+
+    block_frames = round(0.4 * buf.sample_rate)
+    hop_frames = max(1, round(0.1 * buf.sample_rate))
+
+    if buf.num_frames < block_frames:
+        z_single = float(np.mean(sq_sum))
+        if z_single <= 0.0:
+            return -math.inf
+        lufs_single = -0.691 + 10.0 * math.log10(z_single)
+        return -math.inf if lufs_single <= _ABSOLUTE_GATE_LKFS else lufs_single
+
+    csum = np.empty(buf.num_frames + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(sq_sum, dtype=np.float64, out=csum[1:])
+
+    starts = np.arange(0, buf.num_frames - block_frames + 1, hop_frames)
+    z_blocks = (csum[starts + block_frames] - csum[starts]) / float(block_frames)
+    return _integrated_lufs_from_blocks(z_blocks)
+
+
+def measure_ebu_r128_metrics(
+    buf: AudioBuffer,
+    *,
+    true_peak_dbtp: float | None = None,
+) -> LoudnessMetrics:
+    """Measure full ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 metrics in a single K-weight pass.
+
+    If ``true_peak_dbtp`` is provided (for instance from ``limit_true_peak_with_stats``),
+    skips redundant 4x oversampled true-peak resampling.
+    """
+    if not isinstance(buf, AudioBuffer):
+        raise AudioProcessingError(
+            f"measure_ebu_r128_metrics expects an AudioBuffer, got {type(buf).__name__}."
+        )
+    if true_peak_dbtp is not None:
+        if isinstance(true_peak_dbtp, bool) or not isinstance(true_peak_dbtp, (int, float)):
+            raise AudioProcessingError(
+                f"true_peak_dbtp must be a real number or None, got {true_peak_dbtp!r}."
+            )
+        tp_dbtp = float(true_peak_dbtp)
+        if math.isnan(tp_dbtp) or tp_dbtp == math.inf:
+            raise AudioProcessingError(
+                f"true_peak_dbtp cannot be NaN or +inf, got {true_peak_dbtp!r}."
+            )
+    else:
+        tp_dbtp = measure_true_peak_dbtp(buf)
+
+    dc_offset = _measure_dc_offset(buf)
+
+    if buf.is_silent:
+        return LoudnessMetrics(
+            integrated_lufs=-math.inf,
+            loudness_range_lu=0.0,
+            max_short_term_lufs=-math.inf,
+            max_momentary_lufs=-math.inf,
+            true_peak_dbtp=tp_dbtp,
+            dc_offset=dc_offset,
+            crest_factor_db=0.0,
+        )
+
+    peak_db = buf.peak_dbfs
+    rms_db = buf.rms_dbfs
+    crest_factor_db = (
+        max(0.0, peak_db - rms_db) if (math.isfinite(peak_db) and math.isfinite(rms_db)) else 0.0
+    )
+
+    sq_sum = _k_weighted_sq_sum(buf)
+    csum = np.empty(buf.num_frames + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(sq_sum, dtype=np.float64, out=csum[1:])
+
+    hop_frames = max(1, round(0.1 * buf.sample_rate))
+    m_block_frames = round(0.4 * buf.sample_rate)
+    s_block_frames = round(3.0 * buf.sample_rate)
+
+    if buf.num_frames < m_block_frames:
+        z_single = float(np.mean(sq_sum))
+        if z_single <= 0.0:
+            integrated_lufs = -math.inf
+            max_momentary_lufs = -math.inf
+        else:
+            lufs_single = -0.691 + 10.0 * math.log10(z_single)
+            integrated_lufs = -math.inf if lufs_single <= _ABSOLUTE_GATE_LKFS else lufs_single
+            max_momentary_lufs = lufs_single if z_single > 1e-15 else -math.inf
+    else:
+        m_starts = np.arange(0, buf.num_frames - m_block_frames + 1, hop_frames)
+        z_m = (csum[m_starts + m_block_frames] - csum[m_starts]) / float(m_block_frames)
+        integrated_lufs = _integrated_lufs_from_blocks(z_m)
+        max_z_m = float(np.max(z_m))
+        max_momentary_lufs = -math.inf if max_z_m <= 1e-15 else -0.691 + 10.0 * math.log10(max_z_m)
+
+    if buf.num_frames < s_block_frames:
+        z_all = float(csum[-1]) / float(buf.num_frames)
+        max_short_term_lufs = -math.inf if z_all <= 1e-15 else -0.691 + 10.0 * math.log10(z_all)
+        loudness_range_lu = 0.0
+    else:
+        s_starts = np.arange(0, buf.num_frames - s_block_frames + 1, hop_frames)
+        z_s = (csum[s_starts + s_block_frames] - csum[s_starts]) / float(s_block_frames)
+        max_z_s = float(np.max(z_s))
+        max_short_term_lufs = -math.inf if max_z_s <= 1e-15 else -0.691 + 10.0 * math.log10(max_z_s)
+
+        abs_thresh_z = 10.0 ** ((_ABSOLUTE_GATE_LKFS + 0.691) / 10.0)
+        mask_abs_s = z_s > abs_thresh_z
+        if int(np.count_nonzero(mask_abs_s)) < 2:
+            loudness_range_lu = 0.0
+        else:
+            z_s_abs = z_s[mask_abs_s]
+            l_s_abs = -0.691 + 10.0 * np.log10(z_s_abs)
+            gamma_r_lra = (
+                -0.691 + 10.0 * math.log10(float(np.mean(z_s_abs))) - _LRA_RELATIVE_GATE_LU
+            )
+            l_s_rel = l_s_abs[l_s_abs > gamma_r_lra]
+            if l_s_rel.size < 2:
+                loudness_range_lu = 0.0
+            else:
+                p10, p95 = np.percentile(l_s_rel, [10.0, 95.0])
+                loudness_range_lu = max(0.0, float(p95 - p10))
+
+    return LoudnessMetrics(
+        integrated_lufs=integrated_lufs,
+        loudness_range_lu=loudness_range_lu,
+        max_short_term_lufs=max_short_term_lufs,
+        max_momentary_lufs=max_momentary_lufs,
+        true_peak_dbtp=tp_dbtp,
+        dc_offset=dc_offset,
+        crest_factor_db=crest_factor_db,
+    )
+
+
 def measure_true_peak_dbtp(buf: AudioBuffer) -> float:
     """Measure 4x oversampled true-peak amplitude in dBTP."""
     if not isinstance(buf, AudioBuffer):
@@ -129,9 +338,24 @@ def measure_true_peak_dbtp(buf: AudioBuffer) -> float:
         peak_1 = buf.peak_linear
         return -math.inf if peak_1 < 1e-12 else 20.0 * math.log10(peak_1)
 
-    upsampled_raw = resample_poly(buf.samples.astype(np.float64), 4, 1, axis=0)
-    upsampled = np.asarray(upsampled_raw, dtype=np.float64)
-    peak = float(np.max(np.abs(upsampled)))
+    n = buf.num_frames
+    if n <= _DSP_CHUNK_FRAMES:
+        upsampled_raw = resample_poly(buf.samples.astype(np.float64), 4, 1, axis=0)
+        upsampled = np.asarray(upsampled_raw, dtype=np.float64)
+        peak = float(np.max(np.abs(upsampled)))
+    else:
+        peak = 0.0
+        for start in range(0, n, _DSP_CHUNK_FRAMES):
+            end = min(n, start + _DSP_CHUNK_FRAMES)
+            lo = max(0, start - _RESAMPLE_4X_PAD)
+            hi = min(n, end + _RESAMPLE_4X_PAD)
+            up_raw = resample_poly(buf.samples[lo:hi].astype(np.float64), 4, 1, axis=0)
+            up = np.asarray(up_raw, dtype=np.float64)
+            trim_l = 4 * (start - lo)
+            trim_r = min(up.shape[0], trim_l + 4 * (end - start))
+            chunk_peak = float(np.max(np.abs(up[trim_l:trim_r])))
+            if chunk_peak > peak:
+                peak = chunk_peak
     if peak < 1e-12:
         return -math.inf
     return 20.0 * math.log10(peak)
@@ -216,7 +440,9 @@ def normalize_turn_speech(
 
 __all__ = [
     "MONO_TO_STEREO_LUFS_DELTA",
+    "LoudnessMetrics",
     "k_weighting_sos",
+    "measure_ebu_r128_metrics",
     "measure_integrated_lufs",
     "measure_true_peak_dbtp",
     "normalize_to_lufs",
