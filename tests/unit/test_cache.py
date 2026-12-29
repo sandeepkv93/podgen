@@ -315,3 +315,47 @@ def test_get_turn_corrupt_wav_recovery_without_ffmpeg(
         assert f"Corrupt cache entry {t_key}; regenerating" in caplog.text
         assert not wav_path.exists()
         assert not meta_path.exists()
+
+
+def test_cache_stats_and_selective_clear(tmp_path: Path) -> None:
+    cache = PodgenCache(tmp_path / ".podgen_cache")
+
+    # Non-existent cache dir reports zeros cleanly without creating directories.
+    empty_stats = cache.stats()
+    assert empty_stats.turn_entries == 0
+    assert empty_stats.prompt_entries == 0
+    assert empty_stats.total_bytes == 0
+    assert not cache.cache_dir.exists()
+    assert cache.clear() == 0
+
+    buf = AudioBuffer(samples=np.full((1200, 1), 0.1, dtype=np.float32), sample_rate=24000)
+    cache.save_turn("turn_a", buf)
+    cache.save_turn("turn_b", buf)
+
+    provider = FakeTTSProvider()
+    handle = provider.prepare_voice("Alex", VoiceProfile(mode="design", preset="host_male"))
+    cache.save_prompt("prompt_a", handle, provider)
+
+    # Temp files are ignored by stats().
+    (cache.turns_dir / ".tmp_ignored.wav").write_bytes(b"temp")
+
+    st = cache.stats()
+    assert st.turn_entries == 2
+    assert st.prompt_entries == 1
+    assert st.total_bytes > 0
+
+    # Clear turns only -> prompts remain intact.
+    removed_turns = cache.clear(turns=True, prompts=False)
+    assert removed_turns >= 4  # 2 wav + 2 json (+ temp)
+    st_after_turns = cache.stats()
+    assert st_after_turns.turn_entries == 0
+    assert st_after_turns.prompt_entries == 1
+    assert cache.get_prompt_path("prompt_a") is not None
+
+    # Clear prompts only -> cache is empty.
+    removed_prompts = cache.clear(turns=False, prompts=True)
+    assert removed_prompts == 2  # 1 pt + 1 json
+    st_final = cache.stats()
+    assert st_final.turn_entries == 0
+    assert st_final.prompt_entries == 0
+    assert st_final.total_bytes == 0

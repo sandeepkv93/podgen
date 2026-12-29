@@ -71,7 +71,7 @@ class _CustomPluginProvider:
 
 def test_registry_builtins_case_insensitive_and_non_singleton() -> None:
     reg = ProviderRegistry(load_entry_points=False)
-    assert reg.list_names() == ["fake", "omnivoice"]
+    assert reg.list_names() == ["fake", "omnivoice", "openai", "openai_compat"]
     assert reg.get("FAKE") is FakeTTSProvider
     assert reg.get("  OmniVoice ") is OmniVoiceProvider
 

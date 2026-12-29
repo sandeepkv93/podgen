@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -18,12 +18,13 @@ from podgen.audio.buffer import (
     resolve_mix_geometry,
 )
 from podgen.audio.loudness import (
+    LoudnessMetrics,
+    measure_ebu_r128_metrics,
     measure_integrated_lufs,
-    measure_true_peak_dbtp,
     normalize_to_lufs,
     normalize_turn_speech,
 )
-from podgen.audio.mastering import compress_speech_bus, master_audio
+from podgen.audio.mastering import LimiterStats, compress_speech_bus, master_audio_with_stats
 from podgen.config import resolve_target_lufs
 from podgen.exceptions import AudioProcessingError
 from podgen.models import (
@@ -33,6 +34,7 @@ from podgen.models import (
     PauseItem,
     SampleRateOption,
     SfxMode,
+    TurnTiming,
 )
 
 logger = logging.getLogger("podgen.audio.mixer")
@@ -47,6 +49,9 @@ class TurnAudio:
     speaker: str
     buffer: AudioBuffer
     is_error_fallback: bool = False
+    turn_index: int | None = None
+    line_no: int = 0
+    text: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.speaker, str) or not self.speaker.strip():
@@ -58,6 +63,13 @@ class TurnAudio:
         if not isinstance(self.is_error_fallback, bool):
             raise AudioProcessingError(
                 f"TurnAudio 'is_error_fallback' must be a bool, got {self.is_error_fallback!r}."
+            )
+        if self.turn_index is not None:
+            _require_int(self.turn_index, "TurnAudio 'turn_index'", min_value=0)
+        _require_int(self.line_no, "TurnAudio 'line_no'", min_value=0)
+        if not isinstance(self.text, str):
+            raise AudioProcessingError(
+                f"TurnAudio 'text' must be a string, got {type(self.text).__name__}."
             )
 
 
@@ -222,7 +234,7 @@ class MixConfig:
 
 @dataclass(frozen=True)
 class MixResult:
-    """Mastered podcast output buffer, timed chapter markers, and loudness metrics."""
+    """Mastered podcast output buffer, timed chapter markers, turn timings, and loudness metrics."""
 
     buffer: AudioBuffer
     chapters: tuple[ChapterMarker, ...]
@@ -231,6 +243,10 @@ class MixResult:
     target_lufs: float
     speech_start_s: float
     speech_end_s: float
+    turns: tuple[TurnTiming, ...] = ()
+    limiter_stats: LimiterStats | None = None
+    loudness_metrics: LoudnessMetrics | None = None
+    speaker_lufs: dict[str, float] = field(default_factory=dict)
 
 
 def loop_music(
@@ -519,6 +535,8 @@ def mix_podcast(
     insert_sfx_events: list[tuple[int, AudioBuffer]] = []
     overlay_sfx_events: list[tuple[int, AudioBuffer]] = []
     pending_overlays: list[AudioBuffer] = []
+    recorded_turns: list[tuple[TurnAudio, int, int]] = []
+    speaker_lufs_samples: dict[str, list[float]] = {}
 
     cursor_frames = 0
     prev_kind: Literal["none", "turn", "pause", "sfx_insert", "chapter"] = "none"
@@ -563,8 +581,15 @@ def mix_podcast(
 
             turn_buf = norm_turns[idx].resample(mix_sr).match_channels(mix_channels)
             if turn_buf.num_frames > 0:
+                turn_start_frame = cursor_frames
                 speech_chunks.append(turn_buf)
                 cursor_frames += turn_buf.num_frames
+                if not item.is_error_fallback:
+                    recorded_turns.append((item, turn_start_frame, cursor_frames))
+                    if not turn_buf.is_silent:
+                        turn_lufs = measure_integrated_lufs(turn_buf)
+                        if math.isfinite(turn_lufs):
+                            speaker_lufs_samples.setdefault(item.speaker, []).append(turn_lufs)
 
             if not declared_chapters:
                 pre_chapter_content = True
@@ -606,11 +631,13 @@ def mix_podcast(
                 prev_kind = "sfx_insert"
 
             else:
-                # mode == "overlay": peek ahead skipping consecutive overlay SFX items.
+                # mode == "overlay": peek ahead skipping consecutive overlay or silent SFX items.
                 next_non_overlay: TimelineItem | None = None
                 for look_idx in range(idx + 1, len(items)):
                     candidate = items[look_idx]
-                    if isinstance(candidate, SfxAudio) and candidate.mode == "overlay":
+                    if isinstance(candidate, SfxAudio) and (
+                        candidate.mode == "overlay" or look_idx not in active_sfx_indices
+                    ):
                         continue
                     next_non_overlay = candidate
                     break
@@ -782,7 +809,15 @@ def mix_podcast(
     mixed = AudioBuffer(samples=mix_arr.astype(np.float32), sample_rate=mix_sr)
 
     # Stages 5 & 6: Final integrated LUFS alignment + zero-phase true-peak limiter.
-    mastered = master_audio(mixed, target_lufs, ceiling_dbtp=cfg.ceiling_dbtp)
+    mastered, limiter_stats = master_audio_with_stats(
+        mixed, target_lufs, ceiling_dbtp=cfg.ceiling_dbtp
+    )
+    loudness_metrics = measure_ebu_r128_metrics(
+        mastered, true_peak_dbtp=limiter_stats.true_peak_dbtp
+    )
+    speaker_lufs: dict[str, float] = {
+        spk: float(sum(vals) / len(vals)) for spk, vals in speaker_lufs_samples.items() if vals
+    }
 
     # Build ChapterMarker tuple (all timestamps shifted by +t_speech_start).
     chapters_list: list[ChapterMarker] = []
@@ -811,14 +846,32 @@ def mix_podcast(
                 )
             )
 
+    turn_timings: tuple[TurnTiming, ...] = tuple(
+        TurnTiming(
+            turn_index=turn_audio.turn_index if turn_audio.turn_index is not None else seq_idx,
+            line_no=turn_audio.line_no,
+            speaker=turn_audio.speaker,
+            text=turn_audio.text,
+            start_s=float(speech_start_frame + rel_start) / float(mix_sr),
+            end_s=float(speech_start_frame + rel_end) / float(mix_sr),
+            start_frame=speech_start_frame + rel_start,
+            end_frame=speech_start_frame + rel_end,
+        )
+        for seq_idx, (turn_audio, rel_start, rel_end) in enumerate(recorded_turns)
+    )
+
     return MixResult(
         buffer=mastered,
         chapters=tuple(chapters_list),
-        integrated_lufs=measure_integrated_lufs(mastered),
-        true_peak_dbtp=measure_true_peak_dbtp(mastered),
+        integrated_lufs=loudness_metrics.integrated_lufs,
+        true_peak_dbtp=limiter_stats.true_peak_dbtp,
         target_lufs=target_lufs,
         speech_start_s=float(speech_start_frame) / float(mix_sr),
         speech_end_s=float(speech_end_frame) / float(mix_sr),
+        turns=turn_timings,
+        limiter_stats=limiter_stats,
+        loudness_metrics=loudness_metrics,
+        speaker_lufs=speaker_lufs,
     )
 
 

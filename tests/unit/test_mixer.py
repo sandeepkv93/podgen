@@ -308,3 +308,188 @@ class TestMixPodcastMusicAndSfx:
         assert res.chapters[0].title == "Opening"
         assert res.chapters[1].title == "End"
         assert res.true_peak_dbtp <= -1.0
+
+    def test_overlay_sfx_skips_silent_sfx_during_lookahead(self) -> None:
+        t1 = _speech_turn("Alex", duration_s=1.0)
+        t2 = _speech_turn("Ben", duration_s=1.0)
+        long_boom = _tone_buf(
+            duration_s=2.5, freq_hz=120.0, sample_rate=24000, channels=1, amplitude=0.3
+        )
+        silent_sfx = AudioBuffer.silence(0.5, 24000, channels=1)
+
+        res = mix_podcast(
+            [
+                t1,
+                SfxAudio(buffer=long_boom, gain_db=-6.0, mode="overlay"),
+                SfxAudio(buffer=silent_sfx, gain_db=-6.0, mode="insert"),
+                t2,
+            ],
+            config=MixConfig(pause_scale=1.0),
+        )
+        # Overlay skips silent insert SFX and anchors at t2 start (1.8s), ending at 4.3s.
+        assert abs(res.speech_end_s - 4.3) <= 0.05
+        assert res.buffer.slice_seconds(3.0, 4.1).rms_dbfs > -40.0
+
+
+class TestMixPodcastTurnTimings:
+    def test_turn_timings_reflect_intro_offset_pauses_sfx_and_error_fallback(self) -> None:
+        sr = 24000
+        t0 = TurnAudio(
+            speaker="Alex",
+            buffer=AudioBuffer(
+                samples=make_speech_envelope_array(duration_s=1.0, f0_hz=150.0, sample_rate=sr),
+                sample_rate=sr,
+            ),
+            turn_index=0,
+            line_no=5,
+            text="First turn.",
+        )
+        err_fallback = TurnAudio(
+            speaker="Ben",
+            buffer=AudioBuffer.silence(2.0, sr, channels=1),
+            is_error_fallback=True,
+            turn_index=1,
+            line_no=6,
+            text="Failed turn.",
+        )
+        t2 = TurnAudio(
+            speaker="Alex",
+            buffer=AudioBuffer(
+                samples=make_speech_envelope_array(duration_s=1.5, f0_hz=150.0, sample_rate=sr),
+                sample_rate=sr,
+            ),
+            turn_index=2,
+            line_no=8,
+            text="Third turn after pause and sfx.",
+        )
+        chime = _tone_buf(duration_s=0.5, freq_hz=660.0, sample_rate=sr, channels=1, amplitude=0.2)
+        intro = _tone_buf(duration_s=4.0, freq_hz=220.0, sample_rate=sr, channels=1, amplitude=0.2)
+
+        cfg = MixConfig(
+            pause_scale=1.0,
+            speaker_pause_s=0.8,
+            sfx_gap_s=0.25,
+            intro_max_s=4.0,
+            intro_overlap_s=1.0,
+        )
+        res = mix_podcast(
+            [
+                t0,
+                err_fallback,
+                PauseItem(duration_s=1.0, line_no=7),
+                SfxAudio(buffer=chime, gain_db=-6.0, mode="insert"),
+                t2,
+            ],
+            intro_music=intro,
+            config=cfg,
+        )
+
+        # Intro is 4.0s with 1.0s overlap => speech starts at 3.0s at auto-promoted mix_sr (44100 Hz).
+        mix_sr = res.buffer.sample_rate
+        assert mix_sr == 44100
+        speech_start_frames = round(res.speech_start_s * mix_sr)
+        assert speech_start_frames == 3 * mix_sr
+
+        # Error-fallback turn is excluded from turns, but occupies timeline frames!
+        assert len(res.turns) == 2
+        first, second = res.turns
+        assert first.turn_index == 0
+        assert first.line_no == 5
+        assert first.speaker == "Alex"
+        assert first.text == "First turn."
+        assert first.start_frame == speech_start_frames
+        assert first.end_frame == speech_start_frames + mix_sr
+        assert math.isclose(first.start_s, 3.0, abs_tol=1e-6)
+        assert math.isclose(first.end_s, 4.0, abs_tol=1e-6)
+
+        # Timeline after t0 (1.0s):
+        # + 0.8s speaker_pause + 2.0s err_fallback + 1.0s @pause + 0.5s insert @sfx + 0.25s sfx_gap
+        # => relative start = 5.55s; absolute start = 3.0 + 5.55 = 8.55s
+        expected_second_start = speech_start_frames + round(5.55 * mix_sr)
+        expected_second_end = expected_second_start + round(1.5 * mix_sr)
+        assert second.turn_index == 2
+        assert second.line_no == 8
+        assert second.text == "Third turn after pause and sfx."
+        assert second.start_frame == expected_second_start
+        assert second.end_frame == expected_second_end
+        assert math.isclose(second.start_s, expected_second_start / mix_sr, abs_tol=1e-6)
+        assert math.isclose(second.end_s, expected_second_end / mix_sr, abs_tol=1e-6)
+        # Verify active speech audio exists inside the reported frame window.
+        assert res.buffer.slice_frames(second.start_frame, second.end_frame).rms_dbfs > -30.0
+
+    def test_turn_timings_default_seq_index_when_turn_index_unset(self) -> None:
+        t1 = _speech_turn("Alex", duration_s=1.0)
+        t2 = _speech_turn("Ben", duration_s=1.0)
+        res = mix_podcast([t1, t2], config=MixConfig(pause_scale=1.0))
+        assert [t.turn_index for t in res.turns] == [0, 1]
+        assert res.turns[0].start_frame == 0
+        assert res.turns[1].start_frame > res.turns[0].end_frame
+
+
+class TestMixQCTelemetryAndSinglePass4x:
+    def test_mix_populates_loudness_metrics_limiter_stats_and_speaker_lufs(self) -> None:
+        t1 = _speech_turn("Alex", duration_s=1.5, f0_hz=210.0)
+        t2 = _speech_turn("Ben", duration_s=1.5, f0_hz=330.0)
+        t3 = _speech_turn("Alex", duration_s=1.5, f0_hz=240.0)
+        err_fallback = TurnAudio(
+            speaker="FallbackOnly",
+            buffer=AudioBuffer.silence(2.0, 24000, 1),
+            is_error_fallback=True,
+        )
+
+        res = mix_podcast([t1, t2, err_fallback, t3], config=MixConfig(pause_scale=1.0))
+
+        assert res.limiter_stats is not None
+        assert res.loudness_metrics is not None
+        assert res.integrated_lufs == res.loudness_metrics.integrated_lufs
+        assert res.true_peak_dbtp == res.limiter_stats.true_peak_dbtp
+        assert res.loudness_metrics.true_peak_dbtp == res.limiter_stats.true_peak_dbtp
+        assert res.limiter_stats.max_gain_reduction_db >= 0.0
+        assert res.limiter_stats.mean_gain_reduction_db >= 0.0
+        assert math.isfinite(res.loudness_metrics.loudness_range_lu)
+        assert math.isfinite(res.loudness_metrics.crest_factor_db)
+        assert res.loudness_metrics.dc_offset < 1e-3
+
+        assert set(res.speaker_lufs.keys()) == {"Alex", "Ben"}
+        assert "FallbackOnly" not in res.speaker_lufs
+        assert abs(res.speaker_lufs["Alex"] - res.target_lufs) < 1.0
+        assert abs(res.speaker_lufs["Ben"] - res.target_lufs) < 1.0
+
+    def test_mix_podcast_no_redundant_4x_true_peak_resample(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import podgen.audio.loudness as loudness_mod
+        import podgen.audio.mastering as mastering_mod
+
+        orig_tp = loudness_mod.measure_true_peak_dbtp
+        tp_calls = 0
+
+        def _spy_tp(buf: AudioBuffer) -> float:
+            nonlocal tp_calls
+            tp_calls += 1
+            return orig_tp(buf)
+
+        monkeypatch.setattr(loudness_mod, "measure_true_peak_dbtp", _spy_tp)
+        monkeypatch.setattr(mastering_mod, "measure_true_peak_dbtp", _spy_tp)
+
+        # Case 1: Normal speech well below -1.0 dBTP ceiling -> 0 calls to measure_true_peak_dbtp!
+        clean_turn = _speech_turn("Alex", duration_s=1.5, f0_hz=220.0)
+        res_clean = mix_podcast([clean_turn], config=MixConfig(target_lufs=-19.0))
+        assert res_clean.limiter_stats is not None
+        assert res_clean.loudness_metrics is not None
+        assert tp_calls == 0
+
+        # Case 2: Hot target pushing limiter into action -> at most 1 call (inside limiter residual check,
+        # NEVER a redundant 3rd 4x resample from mixer.py or measure_ebu_r128_metrics).
+        tp_calls = 0
+        sr = 24000
+        t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+        spiky = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        spiky[sr // 2] = 0.99
+        spiky[sr // 2 + 1] = -0.99
+        hot_turn = TurnAudio(speaker="Alex", buffer=AudioBuffer(samples=spiky, sample_rate=sr))
+        res_hot = mix_podcast([hot_turn], config=MixConfig(target_lufs=-10.0, ceiling_dbtp=-3.0))
+        assert res_hot.limiter_stats is not None
+        assert res_hot.limiter_stats.max_gain_reduction_db > 0.0
+        assert res_hot.true_peak_dbtp <= -3.0 + 1e-3
+        assert tp_calls <= 1

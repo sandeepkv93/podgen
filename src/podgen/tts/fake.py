@@ -8,6 +8,7 @@ import json
 import math
 import os
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from podgen.models import (
     VoicePreset,
     VoiceProfile,
 )
+from podgen.tts.base import ProviderCapabilities
 from podgen.tts.text_guard import count_cjk_chars, count_words, is_cjk_text
 from podgen.tts.voice_design import VOICE_PRESETS, validate_instruct
 
@@ -44,6 +46,8 @@ def _voice_spec_for_profile(profile: VoiceProfile, canonical_instruct: str | Non
         return f"clone:{profile.ref_audio}"
     if profile.mode == "profile":
         return f"profile:{profile.profile_path}"
+    if profile.mode == "voice":
+        return f"voice:{profile.voice_id or ''}"
     return "auto"
 
 
@@ -167,6 +171,37 @@ class FakeTTSProvider:
     def is_available(cls) -> bool:
         return True
 
+    @classmethod
+    def capabilities(cls) -> ProviderCapabilities:
+        """Declare FakeTTSProvider capabilities (commercial-safe MIT test double)."""
+        return ProviderCapabilities(
+            commercial_safe=True,
+            license_spdx="MIT",
+            supported_modes=frozenset({"design", "clone", "profile", "auto", "voice"}),
+            supports_voice_profiles=True,
+            supports_nonverbal_tags=True,
+            supports_phonemes=True,
+            supports_concurrent_synthesis=True,
+            prompt_extension=".pt",
+        )
+
+    def validate_profile(self, profile: VoiceProfile) -> VoiceProfile:
+        """Validate voice mode, preset membership, and OmniVoice closed-vocabulary instruct."""
+        if not isinstance(profile, VoiceProfile):
+            raise VoiceValidationError(
+                f"Expected VoiceProfile instance, got {type(profile).__name__}."
+            )
+        caps = self.capabilities()
+        if profile.mode not in caps.supported_modes:
+            raise VoiceValidationError(
+                f"Provider '{self.name}' does not support voice mode {profile.mode!r}; "
+                f"supported modes: {', '.join(sorted(caps.supported_modes))}."
+            )
+        canonical = self._resolve_instruct(profile)
+        if profile.instruct is not None and canonical is not None and canonical != profile.instruct:
+            return replace(profile, instruct=canonical)
+        return profile
+
     def __enter__(self) -> FakeTTSProvider:
         return self
 
@@ -210,6 +245,7 @@ class FakeTTSProvider:
                 "mode": profile.mode,
                 "preset": profile.preset,
                 "instruct": profile.instruct,
+                "voice_id": profile.voice_id,
                 "ref_audio": profile.ref_audio,
                 "profile_path": profile.profile_path,
                 "anchor_text": anchor_text,

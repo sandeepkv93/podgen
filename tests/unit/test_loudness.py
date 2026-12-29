@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -10,7 +11,9 @@ import pytest
 from podgen.audio.buffer import AudioBuffer
 from podgen.audio.loudness import (
     MONO_TO_STEREO_LUFS_DELTA,
+    LoudnessMetrics,
     k_weighting_sos,
+    measure_ebu_r128_metrics,
     measure_integrated_lufs,
     measure_true_peak_dbtp,
     normalize_turn_speech,
@@ -154,3 +157,152 @@ class TestTruePeakAndTurnNormalization:
             normalize_turn_speech(quiet, -16.0, mix_channels=3)
         with pytest.raises(AudioProcessingError):
             normalize_turn_speech(quiet, -16.0, is_error_fallback="yes")  # type: ignore[arg-type]
+
+    def test_chunked_lufs_and_true_peak_match_full_buffer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from podgen.audio import loudness as loudness_mod
+
+        sr = 24000
+        n = sr * 3  # 72,000 frames
+        t = np.arange(n, dtype=np.float64) / float(sr)
+        left = 0.25 * np.sin(2.0 * math.pi * 440.0 * t) + 0.1 * np.sin(2.0 * math.pi * 1200.0 * t)
+        right = 0.20 * np.sin(2.0 * math.pi * 660.0 * t)
+        # Plant a sharp spike right across a chunk boundary (16384 frames).
+        left[16383:16386] = [0.9, 1.15, -0.85]
+        stereo = np.stack([left, right], axis=1).astype(np.float32)
+        buf = AudioBuffer(samples=stereo, sample_rate=sr)
+
+        # Full-buffer reference (chunk threshold > n).
+        monkeypatch.setattr(loudness_mod, "_DSP_CHUNK_FRAMES", n + 100)
+        lufs_full = measure_integrated_lufs(buf)
+        tp_full = measure_true_peak_dbtp(buf)
+
+        # Chunked path (force multiple chunks with boundary crossing).
+        monkeypatch.setattr(loudness_mod, "_DSP_CHUNK_FRAMES", 16384)
+        lufs_chunked = measure_integrated_lufs(buf)
+        tp_chunked = measure_true_peak_dbtp(buf)
+
+        assert abs(lufs_chunked - lufs_full) <= 1e-9
+        assert abs(tp_chunked - tp_full) <= 1e-6
+
+
+class TestEbuR128Metrics:
+    def test_ebu_tech_3342_lra_reference_signals_and_relative_gate(self) -> None:
+        # Steady 1 kHz sine >= 3.5s -> LRA == 0.0 LU, crest factor == 20*log10(sqrt(2)) ≈ 3.01 dB.
+        steady = _sine_buf(
+            duration_s=4.0, freq_hz=1000.0, sample_rate=24000, channels=1, amplitude=0.25
+        )
+        m_steady = measure_ebu_r128_metrics(steady)
+        assert isinstance(m_steady, LoudnessMetrics)
+        assert abs(m_steady.integrated_lufs - measure_integrated_lufs(steady)) <= 1e-12
+        assert m_steady.loudness_range_lu <= 0.05
+        assert abs(m_steady.max_momentary_lufs - m_steady.integrated_lufs) <= 0.05
+        assert abs(m_steady.max_short_term_lufs - m_steady.integrated_lufs) <= 0.05
+        assert abs(m_steady.crest_factor_db - 3.0103) <= 0.05
+        assert m_steady.dc_offset <= 1e-5
+
+        # Two-level EBU Tech 3342 reference signal: 10s loud + 10s 10 dB quieter -> LRA == 10.0 LU.
+        loud = _sine_buf(duration_s=10.0, freq_hz=1000.0, sample_rate=24000, amplitude=0.20)
+        mid = _sine_buf(
+            duration_s=10.0,
+            freq_hz=1000.0,
+            sample_rate=24000,
+            amplitude=0.20 * (10.0 ** (-10.0 / 20.0)),
+        )
+        two_level = AudioBuffer.concat([loud, mid])
+        m_two = measure_ebu_r128_metrics(two_level)
+        assert abs(m_two.loudness_range_lu - 10.0) <= 0.25
+
+        # Relative gate (-20 LU): 10s loud + 10s 26 dB quieter -> quiet segment gated out!
+        very_quiet = _sine_buf(
+            duration_s=10.0,
+            freq_hz=1000.0,
+            sample_rate=24000,
+            amplitude=0.20 * (10.0 ** (-26.0 / 20.0)),
+        )
+        gated_sig = AudioBuffer.concat([loud, very_quiet])
+        m_gated = measure_ebu_r128_metrics(gated_sig)
+        assert m_gated.loudness_range_lu < 15.0
+
+    def test_momentary_short_term_burst_dc_offset_and_short_clip_fallbacks(self) -> None:
+        # 5s base with 0.5s +12 dB burst -> M_max > S_max > I.
+        base_a = _sine_buf(duration_s=2.5, freq_hz=1000.0, sample_rate=24000, amplitude=0.05)
+        burst = _sine_buf(duration_s=0.5, freq_hz=1000.0, sample_rate=24000, amplitude=0.25)
+        base_b = _sine_buf(duration_s=2.5, freq_hz=1000.0, sample_rate=24000, amplitude=0.05)
+        sig = AudioBuffer.concat([base_a, burst, base_b])
+        m = measure_ebu_r128_metrics(sig)
+        assert m.max_momentary_lufs > m.max_short_term_lufs
+        assert m.max_short_term_lufs > m.integrated_lufs
+
+        # Clips < 3.0s and < 0.4s fall back cleanly with LRA == 0.0.
+        for dur in (0.2, 1.5):
+            clip = _sine_buf(duration_s=dur, freq_hz=1000.0, sample_rate=24000, amplitude=0.2)
+            mc = measure_ebu_r128_metrics(clip)
+            assert mc.loudness_range_lu == 0.0
+            assert math.isfinite(mc.max_short_term_lufs)
+            assert math.isfinite(mc.max_momentary_lufs)
+            assert abs(mc.integrated_lufs - measure_integrated_lufs(clip)) <= 1e-12
+
+        # Asymmetric stereo DC offset detection (left +0.02, right -0.05 -> dc_offset == 0.05).
+        sr = 24000
+        t = np.arange(sr, dtype=np.float64) / float(sr)
+        left = 0.2 * np.sin(2.0 * math.pi * 440.0 * t) + 0.02
+        right = 0.2 * np.sin(2.0 * math.pi * 440.0 * t) - 0.05
+        dc_buf = AudioBuffer(
+            samples=np.stack([left, right], axis=1).astype(np.float32), sample_rate=sr
+        )
+        m_dc = measure_ebu_r128_metrics(dc_buf)
+        assert abs(m_dc.dc_offset - 0.05) <= 1e-4
+
+    def test_precomputed_true_peak_passthrough_chunked_match_and_json_safety(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from podgen.audio import loudness as loudness_mod
+
+        sr = 24000
+        sig = AudioBuffer.concat(
+            [
+                _sine_buf(
+                    duration_s=2.0, freq_hz=440.0, sample_rate=sr, channels=2, amplitude=0.25
+                ),
+                _sine_buf(
+                    duration_s=2.0, freq_hz=440.0, sample_rate=sr, channels=2, amplitude=0.10
+                ),
+            ]
+        )
+
+        # Chunked vs full buffer match across every LoudnessMetrics field.
+        monkeypatch.setattr(loudness_mod, "_DSP_CHUNK_FRAMES", sig.num_frames + 100)
+        m_full = measure_ebu_r128_metrics(sig)
+        monkeypatch.setattr(loudness_mod, "_DSP_CHUNK_FRAMES", 16384)
+        m_chunked = measure_ebu_r128_metrics(sig)
+        assert abs(m_chunked.integrated_lufs - m_full.integrated_lufs) <= 1e-9
+        assert abs(m_chunked.loudness_range_lu - m_full.loudness_range_lu) <= 1e-9
+        assert abs(m_chunked.max_short_term_lufs - m_full.max_short_term_lufs) <= 1e-9
+        assert abs(m_chunked.max_momentary_lufs - m_full.max_momentary_lufs) <= 1e-9
+        assert abs(m_chunked.dc_offset - m_full.dc_offset) <= 1e-9
+        assert abs(m_chunked.crest_factor_db - m_full.crest_factor_db) <= 1e-9
+
+        # Passing true_peak_dbtp skips measure_true_peak_dbtp completely.
+        def _boom(_buf: AudioBuffer) -> float:
+            raise AssertionError("measure_true_peak_dbtp should not be called")
+
+        monkeypatch.setattr(loudness_mod, "measure_true_peak_dbtp", _boom)
+        m_pass = measure_ebu_r128_metrics(sig, true_peak_dbtp=-1.23)
+        assert m_pass.true_peak_dbtp == -1.23
+
+        # Silence to_dict() converts -inf cleanly to None for strict JSON safety.
+        m_sil = measure_ebu_r128_metrics(AudioBuffer.silence(1.0, sr), true_peak_dbtp=-math.inf)
+        assert m_sil.integrated_lufs == -math.inf
+        assert m_sil.crest_factor_db == 0.0
+        assert m_sil.loudness_range_lu == 0.0
+        dumped = json.dumps(m_sil.to_dict(), allow_nan=False)
+        parsed = json.loads(dumped)
+        assert parsed["integrated_lufs"] is None
+        assert parsed["max_short_term_lufs"] is None
+        assert parsed["max_momentary_lufs"] is None
+        assert parsed["true_peak_dbtp"] is None
+        assert parsed["loudness_range_lu"] == 0.0
+        assert parsed["dc_offset"] == 0.0
+        assert parsed["crest_factor_db"] == 0.0

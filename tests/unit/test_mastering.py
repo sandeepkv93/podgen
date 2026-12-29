@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import shutil
 from pathlib import Path
@@ -11,14 +12,21 @@ import pytest
 
 from podgen.audio.buffer import AudioBuffer
 from podgen.audio.io import export_audio, load_audio
-from podgen.audio.loudness import measure_integrated_lufs, measure_true_peak_dbtp
+from podgen.audio.loudness import (
+    measure_ebu_r128_metrics,
+    measure_integrated_lufs,
+    measure_true_peak_dbtp,
+)
 from podgen.audio.mastering import (
+    LimiterStats,
     align_final_lufs,
     build_atempo_filter_chain,
     compress_dynamic_range,
     compress_speech_bus,
     limit_true_peak,
+    limit_true_peak_with_stats,
     master_audio,
+    master_audio_with_stats,
     realign_speech_bus_lufs,
     time_stretch,
 )
@@ -150,6 +158,50 @@ class TestZeroPhaseTruePeakLimiter:
         reloaded = load_audio(wav_path)
         assert measure_true_peak_dbtp(reloaded) <= -1.0
 
+    def test_monotonic_release_matches_scalar_reference_and_chunked_limiter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from podgen.audio import loudness as loudness_mod
+        from podgen.audio.mastering import _monotonic_release
+
+        sr = 24000
+        rel_ms = 80.0
+        alpha = math.exp(-1.0 / ((rel_ms / 1000.0) * sr))
+        one_minus_alpha = 1.0 - alpha
+
+        # Construct g_min with leading dip, sparse middle dips, dense dip, and trailing dip.
+        n = 50000
+        g_min = np.ones(n, dtype=np.float64)
+        g_min[0:50] = 0.65
+        g_min[2000:2150] = 0.50
+        g_min[2500:2600] = 0.70
+        g_min[20000:20500] = np.linspace(0.4, 0.9, 500)
+        g_min[49900:50000] = 0.60
+
+        ref = np.empty(n, dtype=np.float64)
+        cur = float(g_min[0])
+        ref[0] = cur
+        for idx in range(1, n):
+            tg = float(g_min[idx])
+            cur = tg if tg <= cur else min(tg, alpha * cur + one_minus_alpha * tg)
+            ref[idx] = cur
+
+        got = _monotonic_release(g_min, sample_rate=sr, release_ms=rel_ms)
+        assert np.allclose(got, ref, atol=1e-12, rtol=0.0)
+        assert bool(np.all(got <= g_min + 1e-15))
+
+        # Verify chunked 4x limiter produces identical zero-phase limiting across chunk boundary.
+        t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+        sig = 0.2 * np.sin(2.0 * math.pi * 440.0 * t)
+        spike_idx = 16384  # right on forced chunk boundary
+        sig[spike_idx] = 1.5
+        buf = AudioBuffer(samples=sig.astype(np.float32), sample_rate=sr)
+
+        monkeypatch.setattr(loudness_mod, "_DSP_CHUNK_FRAMES", 16384)
+        limited = limit_true_peak(buf, ceiling_dbtp=-1.0)
+        assert measure_true_peak_dbtp(limited) <= -1.0
+        assert int(np.argmax(np.abs(limited.samples[:, 0]))) == spike_idx
+
 
 class TestTimeStretch:
     def test_build_atempo_filter_chain(self) -> None:
@@ -239,3 +291,76 @@ class TestTimeStretch:
         stretched = time_stretch(src, 2.0, prefer_ffmpeg=True)
         assert stretched.num_frames > 0
         assert abs(stretched.duration_s - 0.1) <= 0.02
+
+
+class TestLimiterAndMasteringStats:
+    def test_clean_below_ceiling_computes_true_peak_without_extra_4x_resample(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from podgen.audio import mastering as mastering_mod
+
+        clean = _sine_buf(duration_s=1.0, freq_hz=440.0, sample_rate=24000, amplitude=0.2)
+        expected_tp = measure_true_peak_dbtp(clean)
+
+        def _fail_tp(_buf: AudioBuffer) -> float:
+            raise AssertionError("measure_true_peak_dbtp must not run when input is below ceiling")
+
+        monkeypatch.setattr(mastering_mod, "measure_true_peak_dbtp", _fail_tp)
+        out, stats = limit_true_peak_with_stats(clean, ceiling_dbtp=-1.0)
+        assert out is clean
+        assert isinstance(stats, LimiterStats)
+        assert stats.max_gain_reduction_db == 0.0
+        assert stats.mean_gain_reduction_db == 0.0
+        assert abs(stats.true_peak_dbtp - expected_tp) <= 1e-5
+
+    def test_limiting_stats_match_wrapper_and_capture_gain_reduction_and_residual_trim(
+        self,
+    ) -> None:
+        sr = 24000
+        t = np.arange(sr, dtype=np.float64) / float(sr)
+        sig = 0.2 * np.sin(2.0 * math.pi * 440.0 * t)
+        sig[12000] = 1.6
+        buf = AudioBuffer(samples=sig.astype(np.float32), sample_rate=sr)
+
+        out_stats, stats = limit_true_peak_with_stats(buf, ceiling_dbtp=-1.0)
+        out_plain = limit_true_peak(buf, ceiling_dbtp=-1.0)
+        assert out_stats == out_plain
+        assert stats.true_peak_dbtp <= -1.0
+        assert abs(stats.true_peak_dbtp - measure_true_peak_dbtp(out_stats)) <= 1e-3
+        assert stats.max_gain_reduction_db > 4.0
+        assert 0.0 < stats.mean_gain_reduction_db < stats.max_gain_reduction_db
+
+        # Intersample overshoot triggers residual trim and updates true_peak_dbtp + GR cleanly.
+        idx = np.arange(4800, dtype=np.float64)
+        overshoot = (0.95 / math.cos(math.pi / 4.0)) * np.cos(0.5 * math.pi * idx + math.pi / 4.0)
+        over_buf = AudioBuffer(samples=overshoot.astype(np.float32), sample_rate=sr)
+        lim_over, over_stats = limit_true_peak_with_stats(over_buf, ceiling_dbtp=-1.0)
+        assert over_stats.true_peak_dbtp <= -1.0
+        assert abs(over_stats.true_peak_dbtp - measure_true_peak_dbtp(lim_over)) <= 1e-3
+        assert over_stats.max_gain_reduction_db >= over_stats.mean_gain_reduction_db > 0.0
+
+    def test_master_audio_with_stats_and_edge_cases(self) -> None:
+        src = _sine_buf(duration_s=2.0, freq_hz=440.0, sample_rate=24000, amplitude=0.35)
+        mastered, stats = master_audio_with_stats(src, target_lufs=-16.0, ceiling_dbtp=-1.0)
+        assert mastered == master_audio(src, target_lufs=-16.0, ceiling_dbtp=-1.0)
+        assert stats.true_peak_dbtp <= -1.0
+
+        metrics = measure_ebu_r128_metrics(mastered, true_peak_dbtp=stats.true_peak_dbtp)
+        assert abs(metrics.integrated_lufs - (-16.0)) <= 0.3
+        assert metrics.true_peak_dbtp == stats.true_peak_dbtp
+
+        # Silent and 1-frame buffers produce JSON-safe LimiterStats.
+        sil = AudioBuffer.silence(0.5, 24000)
+        sil_out, sil_stats = limit_true_peak_with_stats(sil, ceiling_dbtp=-1.0)
+        assert sil_out is sil
+        assert sil_stats.true_peak_dbtp == -math.inf
+        assert sil_stats.max_gain_reduction_db == 0.0
+        parsed_sil = json.loads(json.dumps(sil_stats.to_dict(), allow_nan=False))
+        assert parsed_sil["true_peak_dbtp"] is None
+
+        one = AudioBuffer(samples=np.array([[1.4]], dtype=np.float32), sample_rate=24000)
+        one_out, one_stats = limit_true_peak_with_stats(one, ceiling_dbtp=-1.0)
+        assert one_out.num_frames == 1
+        assert one_stats.true_peak_dbtp <= -1.0
+        assert one_stats.max_gain_reduction_db > 3.0
+        assert one_stats.mean_gain_reduction_db == one_stats.max_gain_reduction_db

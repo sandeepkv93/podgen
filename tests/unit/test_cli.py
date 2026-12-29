@@ -360,3 +360,719 @@ def test_cli_intro_music_none_overrides_missing_script_music(tmp_path: Path) -> 
     )
     assert res_ok.exit_code == 0, res_ok.output
     assert out_wav.is_file()
+
+
+def test_cli_voice_create_validation_and_synthesis_options(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    from pytest import MonkeyPatch
+
+    assert isinstance(monkeypatch, MonkeyPatch)
+    runner = CliRunner()
+    pt_out = tmp_path / "voice.pt"
+
+    # --ref-text without --ref-audio must fail fast.
+    res_bad = runner.invoke(
+        cli,
+        [
+            "voice-create",
+            "--provider",
+            "fake",
+            "--preset",
+            "host_male",
+            "--ref-text",
+            "Should not be allowed",
+            "-o",
+            str(pt_out),
+        ],
+    )
+    assert res_bad.exit_code == 1
+    assert "--ref-text" in res_bad.output
+    assert not pt_out.exists()
+
+    # Forward --num-step, --guidance-scale, --no-denoise, and PODGEN_NUM_STEP env.
+    captured: dict[str, object] = {}
+    import podgen.cli as cli_mod
+
+    orig_create = cli_mod._create_provider
+
+    def _spy_create(provider_name: str, **kwargs: object) -> object:
+        captured.update(kwargs)
+        return orig_create(provider_name, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_mod, "_create_provider", _spy_create)
+    monkeypatch.setenv("PODGEN_NUM_STEP", "16")
+
+    res_env = runner.invoke(
+        cli,
+        [
+            "voice-create",
+            "--provider",
+            "fake",
+            "--preset",
+            "host_male",
+            "--no-denoise",
+            "--guidance-scale",
+            "3.5",
+            "-o",
+            str(pt_out),
+        ],
+    )
+    assert res_env.exit_code == 0, res_env.output
+    assert captured["num_step"] == 16
+    assert captured["guidance_scale"] == 3.5
+
+    res_flag = runner.invoke(
+        cli,
+        [
+            "voice-create",
+            "--provider",
+            "fake",
+            "--preset",
+            "host_male",
+            "--num-step",
+            "24",
+            "-o",
+            str(pt_out),
+        ],
+    )
+    assert res_flag.exit_code == 0, res_flag.output
+    assert captured["num_step"] == 24
+
+
+def test_cli_cache_inspect_and_selective_clear(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cache_dir = tmp_path / ".podgen_cache"
+    script = tmp_path / "ep.txt"
+    script.write_text(
+        "Alex: Caching test turn with enough clean words for anchor.\n", encoding="utf-8"
+    )
+    out_wav = tmp_path / "out.wav"
+
+    res_gen = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--cache-dir",
+            str(cache_dir),
+            "-o",
+            str(out_wav),
+        ],
+    )
+    assert res_gen.exit_code == 0, res_gen.output
+
+    # Text info
+    res_info = runner.invoke(cli, ["cache", "--cache-dir", str(cache_dir)])
+    assert res_info.exit_code == 0, res_info.output
+    assert "Turns: 1" in res_info.output
+    assert "Prompts: 1" in res_info.output
+
+    # JSON info
+    res_json = runner.invoke(cli, ["cache", "--cache-dir", str(cache_dir), "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.output)
+    assert payload["turn_entries"] == 1
+    assert payload["prompt_entries"] == 1
+    assert payload["total_bytes"] > 0
+
+    # Invalid flag combos fail cleanly
+    res_no_clear = runner.invoke(cli, ["cache", "--cache-dir", str(cache_dir), "--turns-only"])
+    assert res_no_clear.exit_code == 1
+    res_both = runner.invoke(
+        cli, ["cache", "--cache-dir", str(cache_dir), "--clear", "--turns-only", "--prompts-only"]
+    )
+    assert res_both.exit_code == 1
+
+    # Clear turns only
+    res_clear_turns = runner.invoke(
+        cli, ["cache", "--cache-dir", str(cache_dir), "--clear", "--turns-only", "--json"]
+    )
+    assert res_clear_turns.exit_code == 0, res_clear_turns.output
+    p_turns = json.loads(res_clear_turns.output)
+    assert p_turns["removed_files"] >= 2
+    assert p_turns["turn_entries"] == 0
+    assert p_turns["prompt_entries"] == 1
+
+    # Clear remaining prompts
+    res_clear_all = runner.invoke(cli, ["cache", "--cache-dir", str(cache_dir), "--clear"])
+    assert res_clear_all.exit_code == 0, res_clear_all.output
+    assert "remaining: 0 turns, 0 prompts" in res_clear_all.output
+
+
+def test_cli_generate_transcript_and_show_notes_flags(tmp_path: Path) -> None:
+    runner = CliRunner()
+    script = tmp_path / "ep.md"
+    script.write_text(
+        "---\n"
+        "title: CLI Transcript Test\n"
+        "show: Dev Cast\n"
+        "---\n"
+        "@chapter Intro\n"
+        "Alex: Hello from the CLI test episode.\n"
+        "Ben: Exporting all transcript formats and show notes.\n",
+        encoding="utf-8",
+    )
+    out_wav = tmp_path / "episode.wav"
+    notes_md = tmp_path / "notes.md"
+
+    res = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_wav),
+            "--transcript",
+            "vtt,srt",
+            "--transcript",
+            "json,md",
+            "--show-notes",
+            str(notes_md),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "episode.vtt").is_file()
+    assert (tmp_path / "episode.srt").is_file()
+    assert (tmp_path / "episode.transcript.json").is_file()
+    assert (tmp_path / "episode.transcript.md").is_file()
+    assert notes_md.is_file()
+    assert "Exported 4 transcript file(s) (json, md, srt, vtt)." in res.output
+    assert f"Exported show notes to {notes_md}." in res.output
+
+    # --quiet suppresses export summary lines while still writing files
+    out_wav_q = tmp_path / "quiet_ep.wav"
+    notes_q = tmp_path / "quiet_notes.md"
+    res_q = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-q",
+            "-o",
+            str(out_wav_q),
+            "--transcript",
+            "vtt",
+            "--show-notes",
+            str(notes_q),
+        ],
+    )
+    assert res_q.exit_code == 0, res_q.output
+    assert res_q.output == ""
+    assert (tmp_path / "quiet_ep.vtt").is_file()
+    assert notes_q.is_file()
+
+    # Invalid transcript format exits with code 1 and clear error
+    res_bad = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(tmp_path / "bad.wav"),
+            "--transcript",
+            "vtt,bogus",
+        ],
+    )
+    assert res_bad.exit_code == 1
+    assert "Unsupported transcript format" in res_bad.output
+
+
+def test_cli_doctor_text_json_and_failure_exit_code(tmp_path: Path, monkeypatch: object) -> None:
+    from pytest import MonkeyPatch
+
+    from podgen.doctor import DoctorCheck, DoctorReport
+
+    assert isinstance(monkeypatch, MonkeyPatch)
+    runner = CliRunner()
+    cache_dir = tmp_path / "doctor_cache"
+
+    res_text = runner.invoke(cli, ["doctor", "--cache-dir", str(cache_dir)])
+    assert res_text.exit_code == 0, res_text.output
+    assert "PodGen Environment Diagnostics" in res_text.stdout
+    assert "core_dependencies" in res_text.stdout
+
+    res_json = runner.invoke(cli, ["doctor", "--cache-dir", str(cache_dir), "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["ok"] is True
+    assert isinstance(payload["checks"], list)
+    assert any(c["name"] == "cache" for c in payload["checks"])
+
+    # When diagnostics report ok=False, `podgen doctor` exits with code 1.
+    import podgen.doctor as doctor_mod
+
+    failing_report = DoctorReport(
+        ok=False,
+        python_version="3.12.0",
+        platform="test-platform",
+        checks=(DoctorCheck(name="python", status="error", summary="Simulated error"),),
+    )
+    monkeypatch.setattr(doctor_mod, "run_diagnostics", lambda **_: failing_report)
+    res_fail = runner.invoke(cli, ["doctor", "--json"])
+    assert res_fail.exit_code == 1
+    fail_payload = json.loads(res_fail.stdout)
+    assert fail_payload["ok"] is False
+    assert fail_payload["checks"][0]["status"] == "error"
+
+
+def test_cli_generate_dry_run_without_out_json_and_zero_provider_loads(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    from pytest import MonkeyPatch
+
+    from podgen.tts.registry import ProviderRegistry
+
+    assert isinstance(monkeypatch, MonkeyPatch)
+    runner = CliRunner()
+    script = tmp_path / "dry.txt"
+    script.write_text(
+        "@chapter Opening\n"
+        "Alex: Welcome back to our dry run execution planner demonstration.\n"
+        "Ben: Zero model weights should ever be loaded during dry run.\n",
+        encoding="utf-8",
+    )
+
+    # Missing -o without --dry-run must exit 2 with clear UsageError message.
+    res_no_out = runner.invoke(cli, ["generate", str(script), "--provider", "fake"])
+    assert res_no_out.exit_code == 2
+    assert "--dry-run" in res_no_out.output
+
+    # Guard ProviderRegistry.create to assert 0 provider instantiations during --dry-run.
+    def _forbid_create(self: ProviderRegistry, name: str, **kwargs: object) -> object:
+        raise AssertionError(f"Dry-run must not instantiate provider '{name}' ({kwargs})")
+
+    monkeypatch.setattr(ProviderRegistry, "create", _forbid_create)
+
+    res_text = runner.invoke(
+        cli,
+        ["generate", str(script), "--provider", "fake", "--dry-run"],
+    )
+    assert res_text.exit_code == 0, res_text.output
+    assert "PodGen Execution Plan (dry-run)" in res_text.stdout
+    assert "Alex" in res_text.stdout
+    assert "Ben" in res_text.stdout
+
+    res_json = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--dry-run",
+            "--json",
+            "--transcript",
+            "vtt",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    plan_data = json.loads(res_json.stdout)
+    assert plan_data["provider"] == "fake"
+    assert plan_data["output_path"] is None
+    assert plan_data["cache_hits"] == 0
+    assert plan_data["cache_misses"] == 2
+    assert plan_data["chapter_count"] == 1
+    assert plan_data["transcript_formats"] == ["vtt"]
+    assert len(plan_data["speakers"]) == 2
+    assert len(plan_data["turns"]) == 2
+
+
+def test_cli_generate_json_success_error_and_progress_modes(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    from pytest import MonkeyPatch
+
+    assert isinstance(monkeypatch, MonkeyPatch)
+    runner = CliRunner()
+    script = tmp_path / "ep.txt"
+    script.write_text(
+        "@chapter Intro\n"
+        "Alex: Hello world from JSON mode with progress reporting.\n"
+        "Ben: Checking clean separation between stdout and stderr.\n",
+        encoding="utf-8",
+    )
+
+    # 1. --json + --progress jsonl: stdout is pure valid JSON; stderr has valid JSONL events.
+    out_wav = tmp_path / "ep_json.wav"
+    res_json_jsonl = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_wav),
+            "--json",
+            "--progress",
+            "jsonl",
+        ],
+    )
+    assert res_json_jsonl.exit_code == 0, res_json_jsonl.output
+    assert out_wav.is_file()
+    result_payload = json.loads(res_json_jsonl.stdout)
+    assert result_payload["output_path"] == str(out_wav)
+    assert result_payload["sample_rate"] == 24000
+    assert result_payload["channels"] == 1
+    assert len(result_payload["turns"]) == 2
+    assert len(result_payload["chapters"]) == 1
+
+    jsonl_lines = [
+        line for line in res_json_jsonl.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    assert len(jsonl_lines) >= 4
+    events = [json.loads(line) for line in jsonl_lines]
+    stages = {ev["stage"] for ev in events}
+    assert {"validate", "synthesize", "mix", "export"}.issubset(stages)
+
+    # 2. --json on PodgenError emits structured JSON error on stdout and exits 1.
+    bad_script = tmp_path / "bad.txt"
+    bad_script.write_text("Alex:   \n", encoding="utf-8")
+    res_err = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(bad_script),
+            "--provider",
+            "fake",
+            "-o",
+            str(tmp_path / "bad.wav"),
+            "--json",
+        ],
+    )
+    assert res_err.exit_code == 1
+    err_payload = json.loads(res_err.stdout)
+    assert err_payload["error"] is True
+    assert err_payload["error_type"] == "ScriptParseError"
+    assert err_payload["line"] == 1
+    assert err_payload["path"] == str(bad_script)
+
+    # 3. --progress lines emits [stage] (cur/total) to stderr without polluting stdout.
+    out_lines = tmp_path / "ep_lines.wav"
+    res_lines = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_lines),
+            "--progress",
+            "lines",
+        ],
+    )
+    assert res_lines.exit_code == 0, res_lines.output
+    assert "[synthesize]" in res_lines.stderr
+    assert "[synthesize]" not in res_lines.stdout
+    assert "Generated " in res_lines.stdout
+
+    # 4. --progress bar renders progress on stderr without polluting stdout.
+    out_bar = tmp_path / "ep_bar.wav"
+    res_bar = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_bar),
+            "--progress",
+            "bar",
+        ],
+    )
+    assert res_bar.exit_code == 0, res_bar.output
+    assert "Synthesizing" in res_bar.stderr
+    assert "[validate]" in res_bar.stderr
+    assert "Generated " in res_bar.stdout
+
+    # 5. --progress none emits no progress lines on stderr.
+    out_none = tmp_path / "ep_none.wav"
+    res_none = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_none),
+            "--progress",
+            "none",
+        ],
+    )
+    assert res_none.exit_code == 0, res_none.output
+    assert "[synthesize]" not in res_none.stderr
+    assert "Synthesizing" not in res_none.stderr
+
+    # 6. --progress auto selects 'bar' on TTY stderr and 'none' on non-TTY stderr.
+    import podgen.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_stderr_is_tty", lambda: True)
+    assert (
+        cli_mod._resolve_progress_mode("auto", verbose=False, quiet=False, as_json=False) == "bar"
+    )
+    assert (
+        cli_mod._resolve_progress_mode("auto", verbose=False, quiet=True, as_json=False) == "none"
+    )
+    assert (
+        cli_mod._resolve_progress_mode("auto", verbose=False, quiet=False, as_json=True) == "none"
+    )
+    assert (
+        cli_mod._resolve_progress_mode("auto", verbose=True, quiet=False, as_json=False) == "lines"
+    )
+    assert (
+        cli_mod._resolve_progress_mode("jsonl", verbose=False, quiet=False, as_json=True) == "jsonl"
+    )
+    monkeypatch.setattr(cli_mod, "_stderr_is_tty", lambda: False)
+    assert (
+        cli_mod._resolve_progress_mode("auto", verbose=False, quiet=False, as_json=False) == "none"
+    )
+
+
+def test_cli_validate_json_and_voice_create_json(tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    # podgen validate --json (valid with warning)
+    warn_script = tmp_path / "warn.txt"
+    warn_script.write_text("Alex: Hi [laughter].\n", encoding="utf-8")
+    res_val = runner.invoke(cli, ["validate", str(warn_script), "--json"])
+    assert res_val.exit_code == 0, res_val.output
+    val_payload = json.loads(res_val.stdout)
+    assert val_payload["valid"] is True
+    assert val_payload["speakers"] == ["Alex"]
+    assert val_payload["turn_count"] == 1
+    assert any(i["code"] == "NONVERBAL_SHORT_TURN" for i in val_payload["issues"])
+
+    # podgen validate --json --strict exits 1 while still outputting valid report JSON
+    res_val_strict = runner.invoke(cli, ["validate", str(warn_script), "--json", "--strict"])
+    assert res_val_strict.exit_code == 1
+    assert json.loads(res_val_strict.stdout)["valid"] is True
+
+    # podgen validate --json on parse failure emits structured JSON error on stdout
+    missing_script = tmp_path / "does_not_exist.txt"
+    res_val_err = runner.invoke(cli, ["validate", str(missing_script), "--json"])
+    assert res_val_err.exit_code == 1
+    val_err = json.loads(res_val_err.stdout)
+    assert val_err["error"] is True
+    assert val_err["error_type"] == "ScriptParseError"
+
+    # podgen voice-create --json (success with audition)
+    pt_out = tmp_path / "host.pt"
+    aud_wav = tmp_path / "audition.wav"
+    res_vc = runner.invoke(
+        cli,
+        [
+            "voice-create",
+            "--provider",
+            "fake",
+            "--preset",
+            "host_male",
+            "--seed",
+            "7",
+            "-o",
+            str(pt_out),
+            "--audition",
+            str(aud_wav),
+            "--json",
+        ],
+    )
+    assert res_vc.exit_code == 0, res_vc.output
+    vc_payload = json.loads(res_vc.stdout)
+    assert vc_payload["output_path"] == str(pt_out)
+    assert vc_payload["audition_path"] == str(aud_wav)
+    assert vc_payload["mode"] == "design"
+    assert isinstance(vc_payload["prompt_key"], str) and vc_payload["prompt_key"]
+
+    # podgen voice-create --json (failure emits structured JSON error on stdout)
+    res_vc_err = runner.invoke(
+        cli,
+        [
+            "voice-create",
+            "--provider",
+            "fake",
+            "--preset",
+            "host_male",
+            "--design",
+            "male",
+            "-o",
+            str(pt_out),
+            "--json",
+        ],
+    )
+    assert res_vc_err.exit_code == 1
+    vc_err = json.loads(res_vc_err.stdout)
+    assert vc_err["error"] is True
+    assert vc_err["error_type"] == "ConfigurationError"
+
+
+def test_cli_qc_subcommand_pass_fail_json_and_missing_file(tmp_path: Path) -> None:
+    runner = CliRunner()
+    script = tmp_path / "ep.txt"
+    script.write_text(
+        "Alex: Generating a mono speech episode at broadcast loudness for QC inspection.\n"
+        "Ben: Verifying both passing and failing broadcast QC profiles.\n",
+        encoding="utf-8",
+    )
+    wav_path = tmp_path / "mono_ep.wav"
+    gen_res = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(wav_path),
+        ],
+    )
+    assert gen_res.exit_code == 0, gen_res.output
+    assert wav_path.is_file()
+
+    # 1. Passing profile (mono_speech targets -19 LUFS) -> exit 0, human-readable output.
+    res_pass = runner.invoke(cli, ["qc", str(wav_path), "--profile", "mono_speech"])
+    assert res_pass.exit_code == 0, res_pass.output
+    assert "Audio QC Report:" in res_pass.stdout
+    assert "[mono_speech] - PASS" in res_pass.stdout
+    assert "[PASS] integrated_lufs:" in res_pass.stdout
+
+    # 2. Failing profile (ebu_r128 targets -23 LUFS vs -19 LUFS) -> exit 1.
+    res_fail = runner.invoke(cli, ["qc", str(wav_path), "--profile", "ebu_r128"])
+    assert res_fail.exit_code == 1
+    assert "[ebu_r128] - FAIL" in res_fail.stdout
+    assert "[FAIL] integrated_lufs:" in res_fail.stdout
+
+    # 3. --json output for pass and fail.
+    res_json_pass = runner.invoke(cli, ["qc", str(wav_path), "--profile", "mono_speech", "--json"])
+    assert res_json_pass.exit_code == 0, res_json_pass.output
+    payload_pass = json.loads(res_json_pass.stdout)
+    assert payload_pass["file"] == str(wav_path)
+    assert payload_pass["profile"] == "mono_speech"
+    assert payload_pass["passed"] is True
+    assert isinstance(payload_pass["checks"], list) and len(payload_pass["checks"]) >= 4
+    assert "integrated_lufs" in payload_pass["metrics"]
+
+    res_json_fail = runner.invoke(cli, ["qc", str(wav_path), "--profile", "ebu_r128", "--json"])
+    assert res_json_fail.exit_code == 1
+    payload_fail = json.loads(res_json_fail.stdout)
+    assert payload_fail["passed"] is False
+
+    # 4. Missing file -> exit 1, structured JSON error under --json.
+    missing_wav = tmp_path / "does_not_exist.wav"
+    res_missing_json = runner.invoke(cli, ["qc", str(missing_wav), "--json"])
+    assert res_missing_json.exit_code == 1
+    err_payload = json.loads(res_missing_json.stdout)
+    assert err_payload["error"] is True
+    assert err_payload["error_type"] == "AudioProcessingError"
+
+    res_missing_text = runner.invoke(cli, ["qc", str(missing_wav)])
+    assert res_missing_text.exit_code == 1
+    assert "Error:" in res_missing_text.stderr
+
+
+def test_cli_generate_qc_flags_and_report(tmp_path: Path) -> None:
+    runner = CliRunner()
+    script = tmp_path / "ep_qc.txt"
+    script.write_text(
+        "Alex: Testing generate CLI with QC retry, profile, and JSON report export.\n"
+        "Ben: Confirming clean summary lines and strict mode enforcement.\n",
+        encoding="utf-8",
+    )
+    out_wav = tmp_path / "ep_qc.wav"
+    qc_report_path = tmp_path / "qc.json"
+
+    res = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_wav),
+            "--qc-retry",
+            "2",
+            "--qc-profile",
+            "mono_speech",
+            "--qc-report",
+            str(qc_report_path),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert out_wav.is_file()
+    assert qc_report_path.is_file()
+    assert "QC [mono_speech]: PASS" in res.stdout
+    assert str(qc_report_path) in res.stdout
+
+    report_data = json.loads(qc_report_path.read_text(encoding="utf-8"))
+    assert report_data["profile"] == "mono_speech"
+    assert report_data["passed"] is True
+
+    # --json includes qc_report and qc_report_path cleanly without printing text lines to stdout.
+    out_wav2 = tmp_path / "ep_qc_json.wav"
+    qc_report_path2 = tmp_path / "qc2.json"
+    res_json = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(out_wav2),
+            "--qc-retry",
+            "1",
+            "--qc-profile",
+            "mono_speech",
+            "--qc-report",
+            str(qc_report_path2),
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    gen_payload = json.loads(res_json.stdout)
+    assert gen_payload["qc_report"]["profile"] == "mono_speech"
+    assert gen_payload["qc_report"]["passed"] is True
+    assert gen_payload["qc_report_path"] == str(qc_report_path2)
+
+    # --qc-strict with mismatched profile exits 1.
+    res_strict = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--no-cache",
+            "-o",
+            str(tmp_path / "strict_fail.wav"),
+            "--qc-profile",
+            "ebu_r128",
+            "--qc-strict",
+            "--json",
+        ],
+    )
+    assert res_strict.exit_code == 1
+    strict_err = json.loads(res_strict.stdout)
+    assert strict_err["error"] is True
+    assert strict_err["error_type"] == "AudioProcessingError"

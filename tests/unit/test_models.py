@@ -460,3 +460,155 @@ class TestPublicImportHygiene:
         assert bool(np.all(np.isfinite(speech)))
         measured_dbfs = 20.0 * float(np.log10(np.sqrt(np.mean(speech.astype(np.float64) ** 2))))
         assert abs(measured_dbfs - (-20.0)) < 0.5
+
+
+class TestJsonSerializationAndPlanModels:
+    def test_top_level_exports_include_doctor_and_plan_models(self) -> None:
+        for name in (
+            "DoctorCheck",
+            "DoctorReport",
+            "run_diagnostics",
+            "SpeakerPlan",
+            "TurnPlan",
+            "ExecutionPlan",
+        ):
+            assert hasattr(podgen, name), f"Missing podgen.{name}"
+            assert name in podgen.__all__
+
+    def test_existing_models_to_dict_are_strictly_json_safe(self) -> None:
+        ch = ChapterMarker(index=0, title="Intro", start_s=0.0, end_s=12.5)
+        issue = ValidationIssue(
+            severity="warning",
+            code="NONVERBAL_SHORT_TURN",
+            message="Short nonverbal turn",
+            line=4,
+            speaker="Alex",
+        )
+        report = ValidationReport(
+            valid=True,
+            issues=(issue,),
+            speakers=("Alex", "Ben"),
+            turn_count=2,
+            chapter_count=1,
+        )
+        err = TurnError(
+            turn_index=1,
+            line_no=8,
+            speaker="Ben",
+            error_type="TTSSynthesisError",
+            message="synthesis failed",
+        )
+        ev = ProgressEvent(stage="synthesize", current=1, total=2, message="Turn 1/2")
+        res = PipelineResult(
+            output_path=Path("/tmp/ep.wav"),
+            duration_s=12.5,
+            sample_rate=24000,
+            channels=1,
+            integrated_lufs=float("-inf"),
+            true_peak_dbtp=float("nan"),
+            chapters=(ch,),
+            chapter_files=(Path("/tmp/ep_00_intro.wav"),),
+            saved_voice_profiles={"Alex": Path("/tmp/Alex.pt")},
+            cache_hits=1,
+            cache_misses=1,
+            errors=(err,),
+            turns=(
+                podgen.TurnTiming(
+                    turn_index=0,
+                    line_no=4,
+                    speaker="Alex",
+                    text="Hello",
+                    start_s=0.0,
+                    end_s=2.0,
+                    start_frame=0,
+                    end_frame=48000,
+                ),
+            ),
+            transcript_files={"vtt": Path("/tmp/ep.vtt")},
+            show_notes_path=Path("/tmp/notes.md"),
+        )
+
+        for obj in (ch, issue, report, err, ev, res):
+            raw = obj.to_dict()
+            encoded = json.dumps(raw, allow_nan=False)
+            assert isinstance(json.loads(encoded), dict)
+
+        res_dict = res.to_dict()
+        assert res_dict["output_path"] == "/tmp/ep.wav"
+        assert res_dict["integrated_lufs"] is None
+        assert res_dict["true_peak_dbtp"] is None
+        assert res_dict["chapter_files"] == ["/tmp/ep_00_intro.wav"]
+        assert res_dict["saved_voice_profiles"] == {"Alex": "/tmp/Alex.pt"}
+        assert res_dict["transcript_files"] == {"vtt": "/tmp/ep.vtt"}
+        assert res_dict["show_notes_path"] == "/tmp/notes.md"
+        assert len(res_dict["chapters"]) == 1
+        assert len(res_dict["errors"]) == 1
+        assert len(res_dict["turns"]) == 1
+
+        report_dict = report.to_dict()
+        assert report_dict["valid"] is True
+        assert report_dict["speakers"] == ["Alex", "Ben"]
+        assert report_dict["issues"][0]["code"] == "NONVERBAL_SHORT_TURN"
+
+    def test_execution_plan_models_frozen_and_json_safe(self) -> None:
+        spk = podgen.SpeakerPlan(
+            speaker="Alex",
+            mode="design",
+            preset="host_male",
+            voice_id=None,
+            lock_voice=True,
+            prompt_key="pk_abc",
+            prompt_cached=False,
+            anchor_tier="tier1",
+            anchor_turn_index=0,
+        )
+        turn = podgen.TurnPlan(
+            turn_index=0,
+            line_no=3,
+            speaker="Alex",
+            text_preview="Welcome to the show.",
+            language="en",
+            speed=1.0,
+            turn_key="tk_123",
+            cached=False,
+            estimated_duration_s=1.6,
+        )
+        warn = ValidationIssue(severity="warning", code="W1", message="Heads up", line=3)
+        plan = podgen.ExecutionPlan(
+            provider="fake",
+            model="k2-fsa/OmniVoice",
+            device="auto",
+            dtype="auto",
+            output_path=Path("/tmp/out.wav"),
+            sample_rate=24000,
+            channels=1,
+            target_lufs=-19.0,
+            use_cache=True,
+            cache_dir=Path("/tmp/.podgen_cache"),
+            speakers=(spk,),
+            turns=(turn,),
+            cache_hits=0,
+            cache_misses=1,
+            estimated_duration_s=1.6,
+            chapter_count=1,
+            transcript_formats=("vtt", "srt"),
+            warnings=(warn,),
+        )
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            plan.provider = "other"  # type: ignore[misc]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            spk.prompt_cached = True  # type: ignore[misc]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            turn.cached = True  # type: ignore[misc]
+
+        plan_dict = plan.to_dict()
+        decoded = json.loads(json.dumps(plan_dict, allow_nan=False))
+        assert decoded["provider"] == "fake"
+        assert decoded["output_path"] == "/tmp/out.wav"
+        assert decoded["cache_dir"] == "/tmp/.podgen_cache"
+        assert decoded["transcript_formats"] == ["vtt", "srt"]
+        assert decoded["speakers"][0]["anchor_tier"] == "tier1"
+        assert decoded["speakers"][0]["anchor_turn_index"] == 0
+        assert decoded["turns"][0]["turn_key"] == "tk_123"
+        assert decoded["warnings"][0]["code"] == "W1"

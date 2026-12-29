@@ -28,7 +28,7 @@ from podgen.models import (
 
 logger = logging.getLogger("podgen.config")
 
-# Exact 17 built-in preset names (instruct definitions live in src/podgen/tts/voice_design.py in M3).
+# Exact 17 built-in preset names (instruct definitions live in src/podgen/tts/voice_design.py).
 DEFAULT_AUTO_CYCLE: tuple[str, ...] = (
     "host_male",
     "cohost_female",
@@ -72,6 +72,8 @@ _VOICE_PROFILE_KEYS: frozenset[str] = frozenset(
         "ref_text",
         "profile_path",
         "preset",
+        "voice_id",
+        "provider_options",
         "language",
         "speed",
         "seed",
@@ -362,12 +364,13 @@ def parse_voice_spec(
     known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
     default_denoise: bool = True,
+    defer_preset_validation: bool = False,
 ) -> tuple[str, VoiceProfile]:
     """Parse repeatable ``--voice '<Speaker>=<spec>'`` syntax (comma- and Windows-path-safe)."""
     if not isinstance(raw, str) or "=" not in raw:
         raise ConfigurationError(
             f"Invalid --voice spec {raw!r}; expected '<Speaker>=<spec>' "
-            "(e.g. 'Alex=host_male', 'Alex=design:male, low pitch', "
+            "(e.g. 'Alex=host_male', 'Alex=voice:alloy', 'Alex=design:male, low pitch', "
             "'Ben=clone:ben.wav|ref_text=Hello', 'Host=profile:host.pt', or 'Alex=auto')."
         )
 
@@ -383,6 +386,12 @@ def parse_voice_spec(
 
     if spec_lower == "auto":
         return speaker, VoiceProfile(mode="auto", denoise=default_denoise)
+
+    if spec_lower.startswith("voice:"):
+        voice_id = spec[len("voice:") :].strip()
+        if not voice_id:
+            raise ConfigurationError(f"Missing voice ID after 'voice:' for speaker '{speaker}'.")
+        return speaker, VoiceProfile(mode="voice", voice_id=voice_id, denoise=default_denoise)
 
     if spec_lower.startswith("preset:"):
         preset_name = spec[len("preset:") :].strip()
@@ -459,13 +468,22 @@ def parse_voice_spec(
             denoise=default_denoise,
         )
 
+    if defer_preset_validation and known_presets is None:
+        if ":" not in spec:
+            return speaker, VoiceProfile(mode="design", preset=spec, denoise=default_denoise)
+        raise ConfigurationError(
+            f"Unrecognized voice spec {spec!r} for speaker '{speaker}'. "
+            "Expected one of: 'auto', 'voice:<id>', 'preset:<name>', 'design:<instruct>', "
+            "'clone:<path>[|ref_text=<transcript>]', 'profile:<path>', or a provider preset name."
+        )
+
     bare_presets = BUILTIN_PRESET_NAMES if known_presets is None else known_presets
     if ":" not in spec and spec in bare_presets:
         return speaker, VoiceProfile(mode="design", preset=spec, denoise=default_denoise)
 
     raise ConfigurationError(
         f"Unrecognized voice spec {spec!r} for speaker '{speaker}'. "
-        "Expected one of: 'auto', 'preset:<name>', 'design:<instruct>', "
+        "Expected one of: 'auto', 'voice:<id>', 'preset:<name>', 'design:<instruct>', "
         "'clone:<path>[|ref_text=<transcript>]', 'profile:<path>', or a built-in preset name "
         f"({', '.join(sorted(bare_presets))})."
     )
@@ -479,6 +497,7 @@ def parse_voice_dict(
     known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
     default_denoise: bool = True,
+    defer_preset_validation: bool = False,
 ) -> VoiceProfile:
     """Parse a structured voice mapping (or shorthand string) into a validated VoiceProfile."""
     if isinstance(data, str):
@@ -488,6 +507,7 @@ def parse_voice_dict(
             known_presets=known_presets,
             instruct_validator=instruct_validator,
             default_denoise=default_denoise,
+            defer_preset_validation=defer_preset_validation,
         )
         return profile
 
@@ -510,10 +530,10 @@ def parse_voice_dict(
             f"Voice 'mode' for speaker '{speaker}' must be a string, got {raw_mode!r}."
         )
     mode_str = raw_mode.strip().lower()
-    if mode_str not in {"design", "clone", "profile", "auto"}:
+    if mode_str not in {"design", "clone", "profile", "auto", "voice"}:
         raise VoiceValidationError(
             f"Invalid voice 'mode' {raw_mode!r} for speaker '{speaker}'; "
-            "expected 'design', 'clone', 'profile', or 'auto'."
+            "expected 'design', 'clone', 'profile', 'auto', or 'voice'."
         )
     mode = cast(VoiceMode, mode_str)
 
@@ -569,6 +589,38 @@ def parse_voice_dict(
             )
         profile_path = resolve_relative_path(raw_profile_path, base_dir)
 
+    raw_voice_id = data.get("voice_id")
+    voice_id: str | None = None
+    if raw_voice_id is not None:
+        if not isinstance(raw_voice_id, str) or not raw_voice_id.strip():
+            raise VoiceValidationError(
+                f"Voice 'voice_id' for speaker '{speaker}' must be a non-empty string."
+            )
+        voice_id = raw_voice_id.strip()
+
+    raw_provider_options = data.get("provider_options")
+    provider_options: tuple[tuple[str, str], ...] = ()
+    if raw_provider_options is not None:
+        if isinstance(raw_provider_options, Mapping):
+            opt_items: list[tuple[str, str]] = []
+            for opt_k, opt_v in raw_provider_options.items():
+                if not isinstance(opt_k, str) or not opt_k.strip():
+                    raise VoiceValidationError(
+                        f"Voice 'provider_options' key for speaker '{speaker}' must be a non-empty string."
+                    )
+                if not isinstance(opt_v, str):
+                    raise VoiceValidationError(
+                        f"Voice 'provider_options[{opt_k!r}]' for speaker '{speaker}' must be a string, "
+                        f"got {type(opt_v).__name__}."
+                    )
+                opt_items.append((opt_k.strip(), opt_v))
+            provider_options = tuple(sorted(opt_items))
+        else:
+            raise VoiceValidationError(
+                f"Voice 'provider_options' for speaker '{speaker}' must be a mapping of strings, "
+                f"got {type(raw_provider_options).__name__}."
+            )
+
     raw_language = data.get("language")
     language: str | None = None
     if raw_language is not None:
@@ -620,6 +672,8 @@ def parse_voice_dict(
         seed=seed,
         lock_voice=lock_voice_raw,
         denoise=denoise_raw,
+        voice_id=voice_id,
+        provider_options=provider_options,
     )
 
 
@@ -629,6 +683,7 @@ def load_voices_file(
     known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
     default_denoise: bool = True,
+    defer_preset_validation: bool = False,
 ) -> dict[str, VoiceProfile]:
     """Load a YAML or JSON speaker-voice mapping file, resolving paths against its directory."""
     file_path = Path(path)
@@ -673,7 +728,8 @@ def load_voices_file(
             bool(inner)
             and set(inner.keys()) <= _VOICE_PROFILE_KEYS
             and any(
-                key in inner for key in ("mode", "preset", "instruct", "ref_audio", "profile_path")
+                key in inner
+                for key in ("mode", "preset", "instruct", "ref_audio", "profile_path", "voice_id")
             )
         )
         if not is_single_profile:
@@ -694,6 +750,7 @@ def load_voices_file(
             known_presets=known_presets,
             instruct_validator=instruct_validator,
             default_denoise=default_denoise,
+            defer_preset_validation=defer_preset_validation,
         )
     return result
 
@@ -701,18 +758,29 @@ def load_voices_file(
 def validate_voice_profile(
     profile: VoiceProfile,
     *,
-    known_presets: Collection[str] = BUILTIN_PRESET_NAMES,
+    known_presets: Collection[str] | None = BUILTIN_PRESET_NAMES,
     instruct_validator: Callable[[str], str] | None = None,
     check_files: bool = False,
+    supported_modes: Collection[str] | None = None,
 ) -> VoiceProfile:
-    """Validate preset membership, optional closed-vocab instruct, and optional file existence."""
+    """Validate mode/preset membership, optional closed-vocab instruct, and optional file existence."""
     if not isinstance(profile, VoiceProfile):
         raise VoiceValidationError(f"Expected VoiceProfile instance, got {type(profile).__name__}.")
 
-    if profile.preset is not None and profile.preset not in known_presets:
+    if supported_modes is not None and profile.mode not in supported_modes:
         raise VoiceValidationError(
-            f"Unknown voice preset {profile.preset!r}. "
-            f"Available presets: {', '.join(sorted(known_presets))}."
+            f"Unsupported voice mode {profile.mode!r}; "
+            f"supported modes: {', '.join(sorted(supported_modes))}."
+        )
+
+    if (
+        profile.preset is not None
+        and known_presets is not None
+        and profile.preset not in known_presets
+    ):
+        available = ", ".join(sorted(known_presets)) if known_presets else "(none)"
+        raise VoiceValidationError(
+            f"Unknown voice preset {profile.preset!r}. Available presets: {available}."
         )
 
     updated = profile
@@ -836,6 +904,7 @@ def resolve_config(
     cli_voices: Mapping[str, VoiceProfile] | None = None,
     cast_voices: Mapping[str, VoiceProfile] | None = None,
     cli_base_dir: Path | None = None,
+    auto_voice_mode: Literal["builtin_presets", "auto"] | None = None,
 ) -> ResolvedConfig:
     """Resolve full 6-level configuration precedence without clobbering lower levels.
 
@@ -1026,13 +1095,24 @@ def resolve_config(
     if cli_voices is not None:
         merged_voices.update(cli_voices)
 
+    effective_auto_mode = (
+        auto_voice_mode
+        if auto_voice_mode is not None
+        else ("builtin_presets" if provider in {"omnivoice", "fake"} else "auto")
+    )
     for idx, speaker in enumerate(script.speakers):
         if speaker not in merged_voices:
-            merged_voices[speaker] = VoiceProfile(
-                mode="design",
-                preset=select_auto_preset(idx, language),
-                denoise=default_denoise,
-            )
+            if effective_auto_mode == "builtin_presets":
+                merged_voices[speaker] = VoiceProfile(
+                    mode="design",
+                    preset=select_auto_preset(idx, language),
+                    denoise=default_denoise,
+                )
+            else:
+                merged_voices[speaker] = VoiceProfile(
+                    mode="auto",
+                    denoise=default_denoise,
+                )
 
     return ResolvedConfig(
         provider=provider,

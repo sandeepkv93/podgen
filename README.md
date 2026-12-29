@@ -2,17 +2,17 @@
 
 **PodGen** converts multi-speaker podcast scripts into broadcast-mastered audio episodes (`WAV`, `FLAC`, `OGG`, `MP3`, `M4A`, `OPUS`) powered by **[`k2-fsa/OmniVoice`](https://github.com/k2-fsa/OmniVoice)** and a pure-NumPy/SciPy float32 audio mastering engine.
 
-> **Breaking Change in v2.0.0:** PodGen v2.0 replaces the legacy `pydub`/ElevenLabs/Coqui/Bark/macOS-`say` architecture with a modern `src/podgen/` package (`requires-python >= 3.10`, tested on Python 3.10–3.13), subcommand CLI (`generate`, `validate`, `voices`, `voice-create`), two-level content-addressed caching, and ITU-R BS.1770-4 / EBU R128 loudness mastering.
+> **Breaking Change in v2.0.0:** PodGen v2.0 replaces the legacy `pydub`/ElevenLabs/Coqui/Bark/macOS-`say` architecture with a modern `src/podgen/` package (`requires-python >= 3.10`, tested on Python 3.10–3.13), subcommand CLI (`generate`, `validate`, `voices`, `voice-create`, `cache`, `doctor`, `qc`), two-level content-addressed caching, and ITU-R BS.1770-4 / EBU R128 loudness mastering.
 
 ---
 
 ## Key Features
 
-- **OmniVoice-First Multi-Speaker Synthesis:** Supports Voice Design (closed-vocabulary attributes & 17 built-in presets), Zero-Shot Voice Cloning (`clone:<audio>`), and reusable locked `.pt` Voice Profiles (`profile:<path>`), plus a deterministic zero-ML `fake` provider for fast dry runs and CI.
+- **Multi-Provider Synthesis (OmniVoice + Commercial-Safe OpenAI-Compatible HTTP + `fake`):** Supports `omnivoice` (Voice Design with 17 built-in presets, Zero-Shot Cloning `clone:<audio>`, and locked `.pt` profiles), a zero-dependency commercial-safe `openai` HTTP provider (OpenAI Speech API & OpenAI-compatible servers like Kokoro-FastAPI, Chatterbox, Speaches, vLLM-Omni), plus a deterministic zero-ML `fake` provider for CI and dry runs.
 - **Anchor-and-Clone Speaker Locking:** Automatically locks each speaker's timbre on a clean, language-native anchor turn (`VoiceClonePrompt`) so multi-turn episodes stay consistent even across mid-script `@lang` switches.
-- **Broadcast Float32 DSP & Mastering:** In-house ITU-R BS.1770-4 / EBU R128 loudness metering (`-19 LUFS` mono speech-only, `-16 LUFS` stereo with music/SFX), dynamic speech compression, zero-phase centered 4× oversampled `-1.0 dBTP` true-peak limiting, and non-clashing intro/background/outro ducking.
-- **Rich Multi-Format Scripts:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, and inline `[laughter]`/`[sigh]`/CMU phoneme tags.
-- **Two-Level Content-Addressed Caching:** `.podgen_cache/` caches both synthesized turn WAVs (`turns/`) and locked speaker prompts (`prompts/`) with atomic writes and automatic corrupt-entry recovery.
+- **Broadcast Float32 DSP, EBU R128 QC & Pre-Cache Anomaly Guard:** In-house ITU-R BS.1770-4 / EBU R128 loudness metering (`-19 LUFS` mono speech-only, `-16 LUFS` stereo with music/SFX), single-pass 4× oversampled `-1.0 dBTP` true-peak limiting, non-clashing intro/background/outro ducking, pre-cache neural TTS anomaly detection with automatic seed-stepped retries (`--qc-retry`), and broadcast QC reports (`podgen qc`, `--qc-profile`, `--qc-report`, `--qc-strict`).
+- **Rich Multi-Format Scripts, Transcripts & Show Notes:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, inline `[laughter]`/`[sigh]`/CMU phoneme tags, sample-accurate transcripts (`--transcript vtt,srt,json,md`), and Markdown show notes (`--show-notes`).
+- **Automation-First CLI & Diagnostics:** Zero-model-load execution planning (`--dry-run`), structured machine-readable JSON output (`--json`), configurable stderr progress (`--progress bar|lines|jsonl|none`), environment diagnostics (`podgen doctor`), and two-level `.podgen_cache/` inspection/clearing (`podgen cache`).
 - **Permissive Core Dependencies:** Only 6 MIT/BSD runtime dependencies (`click`, `numpy`, `scipy`, `soundfile`, `pyyaml`, `python-dotenv`). `WAV`, `FLAC`, and `OGG` work natively without `ffmpeg`.
 
 ---
@@ -226,10 +226,13 @@ PodGen caches synthesized turns and locked voice prompts in `.podgen_cache/` (`t
 
 | Command | Purpose |
 |---|---|
-| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode. |
-| `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--strict`, `--export-json`). |
-| `podgen voices` | List available TTS providers, 17 presets, and 6 closed-vocabulary categories (`--json`). |
-| `podgen voice-create -o <OUT.pt>` | Create and save a reusable locked `.pt` voice profile (`--ref-audio`, `--design`, or `--preset`, optional `--audition <WAV>`). |
+| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode (`--provider omnivoice\|openai\|fake`, `--transcript`, `--show-notes`, `--dry-run`, `--json`, `--progress`, `--qc-retry`, `--qc-profile`, `--qc-report`, `--qc-strict`). |
+| `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--provider`, `--strict`, `--export-json`, `--json`). |
+| `podgen voices` | List available TTS providers (with commercial-safety & license metadata), 17 presets, and 6 closed-vocabulary categories (`--json`). |
+| `podgen voice-create -o <OUT.pt>` | Create and save a reusable locked `.pt` voice profile (`--ref-audio`, `--design`, or `--preset`, optional `--audition <WAV>`, `--json`). |
+| `podgen cache` | Inspect or clear the `.podgen_cache/` turn and voice-prompt cache (`--clear`, `--turns-only`, `--prompts-only`, `--json`). |
+| `podgen doctor` | Diagnose Python version, core/optional dependencies, accelerator, `ffmpeg`, provider availability, and cache writability (`--cache-dir`, `--json`). |
+| `podgen qc <AUDIO_FILE>` | Evaluate an existing audio file against EBU R128 / podcast broadcast QC profiles (`--profile apple_podcasts\|ebu_r128\|mono_speech\|spotify`, `--json`). |
 
 > **Migrating from v1:** Legacy root flags (`-s`, `--script`, `--speaker-map`, `--preview-voices`, `--export-json`) were removed in v2.0 and exit with code `2` and a migration hint.
 

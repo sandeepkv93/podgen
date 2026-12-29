@@ -1,7 +1,8 @@
-"""Abstract TTS provider protocol for PodGen v2.0."""
+"""Abstract TTS provider protocol and capability metadata for PodGen v2.0."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -12,9 +13,24 @@ from podgen.models import (
     SynthesisRequest,
     SynthesizedAudio,
     VoiceHandle,
+    VoiceMode,
     VoicePreset,
     VoiceProfile,
 )
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Declared runtime, licensing, and feature capabilities of a TTS provider."""
+
+    commercial_safe: bool = False
+    license_spdx: str = "Unknown"
+    supported_modes: frozenset[VoiceMode] = frozenset({"design", "clone", "profile", "auto"})
+    supports_voice_profiles: bool = True
+    supports_nonverbal_tags: bool = True
+    supports_phonemes: bool = True
+    supports_concurrent_synthesis: bool = False
+    prompt_extension: str = ".pt"
 
 
 @runtime_checkable
@@ -76,4 +92,23 @@ class TTSProvider(Protocol):
         ...
 
 
-__all__ = ["TTSProvider"]
+def get_provider_capabilities(
+    provider: TTSProvider | type[TTSProvider],
+) -> ProviderCapabilities:
+    """Return provider capabilities, falling back to backward-compatible defaults.
+
+    Accepts either a ``TTSProvider`` instance or a ``TTSProvider`` class (when
+    ``capabilities`` is implemented as a ``@classmethod`` or ``@staticmethod``).
+    """
+    cap_fn = getattr(provider, "capabilities", None)
+    if callable(cap_fn):
+        try:
+            caps = cap_fn()
+        except TypeError:
+            return ProviderCapabilities()
+        if isinstance(caps, ProviderCapabilities):
+            return caps
+    return ProviderCapabilities()
+
+
+__all__ = ["ProviderCapabilities", "TTSProvider", "get_provider_capabilities"]
