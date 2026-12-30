@@ -19,6 +19,7 @@ from podgen.exceptions import ConfigurationError
 from podgen.models import SfxMode, VoiceMode
 from podgen.parser import NONVERBAL_TAGS
 from podgen.transcripts import SUPPORTED_TRANSCRIPT_FORMATS
+from podgen.tts.openai_compat import OPENAI_VOICE_PRESETS
 from podgen.tts.voice_design import CLOSED_VOCAB_CATEGORIES, VOICE_PRESETS
 
 SCHEMA_DRAFT_2020_12: str = "https://json-schema.org/draft/2020-12/schema"
@@ -39,6 +40,10 @@ def _preset_names() -> list[str]:
     return list(VOICE_PRESETS.keys())
 
 
+def _openai_preset_names() -> list[str]:
+    return list(OPENAI_VOICE_PRESETS.keys())
+
+
 def _closed_vocab_description() -> str:
     parts: list[str] = []
     for category, langs in CLOSED_VOCAB_CATEGORIES.items():
@@ -51,9 +56,10 @@ def _closed_vocab_description() -> str:
             segments.append(f"ZH: {', '.join(zh_tokens)}")
         parts.append(f"{category} ({'; '.join(segments)})")
     return (
-        "Comma-separated closed-vocabulary OmniVoice Voice Design tokens "
+        "Voice design instructions. For OmniVoice, use comma-separated closed-vocabulary tokens "
         "(at most one token per category; do not mix English accents with Chinese dialects). "
         + " ".join(f"{part}." for part in parts)
+        + " OpenAI-compatible and custom providers also accept free-form style instructions."
     )
 
 
@@ -64,6 +70,15 @@ def _preset_catalog_description() -> str:
     ]
     return (
         f"Built-in OmniVoice voice design preset ({len(entries)} presets): "
+        + "; ".join(entries)
+        + "."
+    )
+
+
+def _openai_preset_catalog_description() -> str:
+    entries = [f"{name} ({preset.description})" for name, preset in OPENAI_VOICE_PRESETS.items()]
+    return (
+        f"Built-in OpenAI-compatible voice preset ({len(entries)} presets): "
         + "; ".join(entries)
         + "."
     )
@@ -90,12 +105,35 @@ def _pronunciation_map_def() -> dict[str, Any]:
 
 def _voice_defs() -> dict[str, Any]:
     preset_names = _preset_names()
+    openai_preset_names = _openai_preset_names()
     voice_modes = _voice_modes()
     return {
         "voicePreset": {
-            "type": "string",
-            "enum": preset_names,
-            "description": _preset_catalog_description(),
+            "anyOf": [
+                {
+                    "type": "string",
+                    "enum": preset_names,
+                    "description": _preset_catalog_description(),
+                },
+                {
+                    "type": "string",
+                    "enum": openai_preset_names,
+                    "description": _openai_preset_catalog_description(),
+                },
+                {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": r"\S",
+                    "description": (
+                        "Provider-specific voice preset name supported by the active TTS provider "
+                        "(e.g. OpenAI-compatible or custom plugin presets)."
+                    ),
+                },
+            ],
+            "description": (
+                "Built-in OmniVoice preset, built-in OpenAI-compatible preset, or any non-empty "
+                "provider-specific preset identifier."
+            ),
         },
         "voiceSpecString": {
             "anyOf": [
@@ -107,8 +145,8 @@ def _voice_defs() -> dict[str, Any]:
                 },
             ],
             "description": (
-                "Shorthand voice specification: a built-in preset name, 'auto', "
-                "'voice:<id>', 'preset:<name>', 'design:<instruct>', "
+                "Shorthand voice specification: a built-in or provider-specific preset name, "
+                "'auto', 'voice:<id>', 'preset:<name>', 'design:<instruct>', "
                 "'clone:<path>[|ref_text=<transcript>]', or 'profile:<path>'."
             ),
         },
@@ -133,8 +171,9 @@ def _voice_defs() -> dict[str, Any]:
                         {"type": "null"},
                     ],
                     "description": (
-                        "Built-in OmniVoice preset name (requires mode='design'; cannot be "
-                        "combined with instruct, ref_audio, ref_text, profile_path, or voice_id)."
+                        "Built-in or provider-specific voice preset name (requires mode='design'; "
+                        "cannot be combined with instruct, ref_audio, ref_text, profile_path, "
+                        "or voice_id)."
                     ),
                 },
                 "instruct": {

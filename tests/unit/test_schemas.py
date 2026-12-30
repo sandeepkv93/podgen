@@ -34,12 +34,119 @@ from podgen.models import (
 from podgen.parser import script_to_dict
 from podgen.schemas import SUPPORTED_SCHEMA_TARGETS, export_schema, generate_schema
 from podgen.transcripts import SUPPORTED_TRANSCRIPT_FORMATS
+from podgen.tts.openai_compat import OPENAI_VOICE_PRESETS
 from podgen.tts.voice_design import CLOSED_VOCAB_CATEGORIES, VOICE_PRESETS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "src" / "podgen"
 WORKFLOW_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+
+
+def _resolve_ref(ref: str, root: dict[str, Any]) -> dict[str, Any]:
+    assert ref.startswith("#/"), f"Unsupported $ref: {ref}"
+    node: Any = root
+    for part in ref[2:].split("/"):
+        node = node[part]
+    assert isinstance(node, dict)
+    return node
+
+
+def _check_json_type(instance: Any, expected: str) -> bool:
+    if expected == "null":
+        return instance is None
+    if expected == "boolean":
+        return isinstance(instance, bool)
+    if expected == "integer":
+        return isinstance(instance, int) and not isinstance(instance, bool)
+    if expected == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    if expected == "string":
+        return isinstance(instance, str)
+    if expected == "array":
+        return isinstance(instance, list)
+    if expected == "object":
+        return isinstance(instance, dict)
+    raise AssertionError(f"Unsupported JSON Schema type: {expected}")
+
+
+def _matches_schema(instance: Any, schema: dict[str, Any], root: dict[str, Any]) -> bool:
+    """Minimal Draft 2020-12 subset evaluator for validating PodGen schemas with zero extra deps."""
+    if "$ref" in schema and not _matches_schema(instance, _resolve_ref(schema["$ref"], root), root):
+        return False
+
+    if "const" in schema and (
+        instance != schema["const"] or type(instance) is not type(schema["const"])
+    ):
+        return False
+
+    if "enum" in schema and not any(
+        instance == cand and type(instance) is type(cand) for cand in schema["enum"]
+    ):
+        return False
+
+    if "type" in schema:
+        allowed = [schema["type"]] if isinstance(schema["type"], str) else list(schema["type"])
+        if not any(_check_json_type(instance, t) for t in allowed):
+            return False
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            return False
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            return False
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            return False
+        if "maximum" in schema and instance > schema["maximum"]:
+            return False
+        if "exclusiveMinimum" in schema and instance <= schema["exclusiveMinimum"]:
+            return False
+
+    if isinstance(instance, list) and "items" in schema:
+        item_schema = schema["items"]
+        if not all(_matches_schema(el, item_schema, root) for el in instance):
+            return False
+
+    if isinstance(instance, dict):
+        for req_key in schema.get("required", ()):
+            if req_key not in instance:
+                return False
+        if "propertyNames" in schema:
+            pn_schema = schema["propertyNames"]
+            if not all(_matches_schema(k, pn_schema, root) for k in instance):
+                return False
+        props = schema.get("properties", {})
+        addl = schema.get("additionalProperties", True)
+        for k, v in instance.items():
+            if k in props:
+                if not _matches_schema(v, props[k], root):
+                    return False
+            elif addl is False or (isinstance(addl, dict) and not _matches_schema(v, addl, root)):
+                return False
+
+    if "anyOf" in schema and not any(
+        _matches_schema(instance, sub, root) for sub in schema["anyOf"]
+    ):
+        return False
+
+    if "oneOf" in schema:
+        matches = sum(1 for sub in schema["oneOf"] if _matches_schema(instance, sub, root))
+        if matches != 1:
+            return False
+
+    if "allOf" in schema and not all(
+        _matches_schema(instance, sub, root) for sub in schema["allOf"]
+    ):
+        return False
+
+    return not (
+        "if" in schema
+        and _matches_schema(instance, schema["if"], root)
+        and "then" in schema
+        and not _matches_schema(instance, schema["then"], root)
+    )
 
 
 class TestSchemaGeneration:
@@ -124,9 +231,15 @@ class TestScriptAndVoicesSchemaSync:
         schema = generate_schema(target)
         defs = schema["$defs"]
 
-        preset_enum = defs["voicePreset"]["enum"]
-        assert len(preset_enum) == 17
-        assert preset_enum == list(VOICE_PRESETS.keys())
+        voice_preset_branches = defs["voicePreset"]["anyOf"]
+        enum_branches = [b["enum"] for b in voice_preset_branches if "enum" in b]
+        assert list(VOICE_PRESETS.keys()) in enum_branches
+        assert len(VOICE_PRESETS) == 17
+        assert list(OPENAI_VOICE_PRESETS.keys()) in enum_branches
+        assert any(
+            b.get("type") == "string" and b.get("minLength") == 1 and "enum" not in b
+            for b in voice_preset_branches
+        )
 
         voice_profile = defs["voiceProfile"]
         props = voice_profile["properties"]
@@ -157,6 +270,60 @@ class TestScriptAndVoicesSchemaSync:
             assert category in instruct_desc
             for token in (*langs["en"], *langs["zh"]):
                 assert token in instruct_desc
+
+    @pytest.mark.parametrize("target", ["script", "voices"])
+    def test_provider_specific_presets_and_invalid_presets_validation(self, target: str) -> None:
+        schema = generate_schema(target)
+
+        def _wrap(voices_map: dict[str, Any]) -> dict[str, Any]:
+            if target == "script":
+                return {
+                    "voices": voices_map,
+                    "items": [{"type": "turn", "speaker": "Alex", "text": "Hello."}],
+                }
+            return {"voices": voices_map}
+
+        # Valid OmniVoice, OpenAI-compatible, and custom provider preset assignments (structured & shorthand).
+        valid_voices: dict[str, Any] = {
+            "Alex": {"mode": "design", "preset": "host_male"},
+            "Ben": {"mode": "design", "preset": "coral"},
+            "Cara": {"mode": "design", "preset": "my_custom_plugin_preset"},
+            "Dan": "coral",
+            "Eve": "my_custom_plugin_preset",
+            "Fay": {"mode": "voice", "voice_id": "nova"},
+            "Gus": {"mode": "design", "instruct": "Speak calmly and clearly."},
+            "Hal": "auto",
+        }
+        assert _matches_schema(_wrap(valid_voices), schema, schema)
+        if target == "voices":
+            assert _matches_schema(valid_voices, schema, schema)
+
+        # Serialized script_to_dict() with OpenAI preset validates cleanly against script schema.
+        if target == "script":
+            parsed = ParsedScript(
+                metadata=EpisodeMetadata(title="OpenAI Demo"),
+                voices={
+                    "Alex": VoiceProfile(mode="design", preset="coral"),
+                    "Ben": VoiceProfile(mode="voice", voice_id="nova"),
+                    "Cara": VoiceProfile(mode="design", preset="studio_custom_v1"),
+                },
+                items=(ScriptTurn(speaker="Alex", text="Hello world.", line_no=1),),
+            )
+            assert _matches_schema(script_to_dict(parsed), schema, schema)
+
+        # Invalid structured presets (empty string, whitespace-only, non-string) must be rejected.
+        for bad_preset in ("", "   ", 123, True, ["coral"], {"name": "coral"}):
+            bad_doc = _wrap({"Alex": {"mode": "design", "preset": bad_preset}})
+            assert not _matches_schema(bad_doc, schema, schema), (
+                f"Expected invalid preset {bad_preset!r} to be rejected by {target} schema"
+            )
+
+        # Invalid shorthand voice specs (empty string, whitespace-only, non-string) must be rejected.
+        for bad_spec in ("", "   ", 123, True, ["coral"]):
+            bad_doc = _wrap({"Alex": bad_spec})
+            assert not _matches_schema(bad_doc, schema, schema), (
+                f"Expected invalid voice spec {bad_spec!r} to be rejected by {target} schema"
+            )
 
     def test_script_schema_matches_metadata_and_items_contract(self) -> None:
         schema = generate_schema("script")
