@@ -1556,3 +1556,353 @@ def test_pipeline_qc_report_json_export_validation_and_strict_broadcast_failure(
     assert strict_report.is_file()
     assert json_mod.loads(strict_report.read_text(encoding="utf-8"))["passed"] is False
     assert not (tmp_path / "strict_fail.wav").exists()
+
+
+def test_parse_turns_slice_and_resolve_chapter_slice_helpers() -> None:
+    from podgen.exceptions import ConfigurationError
+    from podgen.models import ChapterItem, PauseItem, ScriptTurn
+    from podgen.pipeline import parse_turns_slice, resolve_chapter_slice
+
+    assert parse_turns_slice("1", 5) == {0}
+    assert parse_turns_slice("2-4", 5) == {1, 2, 3}
+    assert parse_turns_slice("1, 3-4, 5", 5) == {0, 2, 3, 4}
+
+    for bad_spec in ("", "   ", "0", "6", "4-2", "1-6", "1,,2", "1-2-3", "-1", "abc"):
+        with pytest.raises(ConfigurationError):
+            parse_turns_slice(bad_spec, 5)
+
+    items = (
+        ScriptTurn(speaker="Alex", text="Opening teaser line.", line_no=1),
+        ChapterItem(title="Intro", line_no=2),
+        ScriptTurn(speaker="Alex", text="Welcome to intro.", line_no=3),
+        PauseItem(duration_s=0.5, line_no=4),
+        ScriptTurn(speaker="Ben", text="Glad to be here.", line_no=5),
+        ChapterItem(title="Deep Dive", line_no=6),
+        ScriptTurn(speaker="Ben", text="Now for the deep dive.", line_no=7),
+        ChapterItem(title="Empty Chapter", line_no=8),
+    )
+
+    # Case-insensitive title match and 1-based index match
+    assert resolve_chapter_slice("  deep dive ", items) == ({3}, (5, 7))
+    assert resolve_chapter_slice("2", items) == ({3}, (5, 7))
+    assert resolve_chapter_slice("1", items) == ({1, 2}, (1, 5))
+    assert resolve_chapter_slice("0", items) == ({0}, (0, 1))
+    assert resolve_chapter_slice("opening", items) == ({0}, (0, 1))
+
+    # Empty chapter and missing chapter errors
+    with pytest.raises(ConfigurationError, match="no dialogue turns"):
+        resolve_chapter_slice("Empty Chapter", items)
+    with pytest.raises(ConfigurationError, match="Available chapters"):
+        resolve_chapter_slice("Nonexistent", items)
+    with pytest.raises(ConfigurationError, match="no @chapter"):
+        resolve_chapter_slice("Intro", (ScriptTurn(speaker="Alex", text="Only turn.", line_no=1),))
+
+
+def test_slice_preview_turns_and_chapter_preserve_anchors_and_cache_keys(tmp_path: Path) -> None:
+    from podgen.exceptions import ConfigurationError
+
+    script = tmp_path / "sliced.txt"
+    script.write_text(
+        "@chapter Opening Remarks\n"
+        "Alex: Welcome everyone to our multi chapter technical podcast episode today.\n"
+        "@pause 1.0s\n"
+        "Ben: Thanks Alex, excited to cover all three chapters with you today.\n"
+        "@chapter Core Architecture\n"
+        "Alex: Let us walk through the content addressed cache design step by step.\n"
+        "Cara: Jumping in for chapter two only so we can verify speaker filtering.\n"
+        "@chapter Wrap Up\n"
+        "Ben: That wraps up everything for this week, see you next episode.\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".podgen_cache"
+
+    # Mutual exclusion check
+    with pytest.raises(ConfigurationError, match="Cannot combine"):
+        PodcastPipeline(FakeTTSProvider()).plan(
+            script,
+            PipelineConfig(turns_slice="1-2", chapter_filter="1", cache_dir=cache_dir),
+        )
+
+    # Full-episode dry-run plan establishes ground-truth prompt_keys, anchors, and turn_keys.
+    full_plan = PodcastPipeline().plan(
+        script,
+        PipelineConfig(provider="fake", cache_dir=cache_dir, seed=42),
+    )
+    assert full_plan.selected_turns == 5
+    assert full_plan.total_turns == 5
+    assert full_plan.slice_description is None
+    full_spk_by_name = {s.speaker: s for s in full_plan.speakers}
+    full_turn_by_idx = {t.turn_index: t for t in full_plan.turns}
+
+    # Slice plan for --turns 3-4 (Alex turn 3 + Cara turn 4; Ben is NOT in slice).
+    slice_plan = PodcastPipeline().plan(
+        script,
+        PipelineConfig(provider="fake", cache_dir=cache_dir, seed=42, turns_slice="3-4"),
+    )
+    assert slice_plan.selected_turns == 2
+    assert slice_plan.total_turns == 5
+    assert slice_plan.slice_description == "turns 3-4"
+    assert [s.speaker for s in slice_plan.speakers] == ["Alex", "Cara"]
+    assert [t.turn_index for t in slice_plan.turns] == [2, 3]
+    assert slice_plan.cache_hits == 0
+    assert slice_plan.cache_misses == 2
+    assert slice_plan.estimated_duration_s < full_plan.estimated_duration_s
+
+    # CRITICAL INVARIANT: speaker anchor & prompt_key and turn_key match full render identically!
+    for spk_plan in slice_plan.speakers:
+        assert spk_plan.prompt_key == full_spk_by_name[spk_plan.speaker].prompt_key
+        assert spk_plan.anchor_turn_index == full_spk_by_name[spk_plan.speaker].anchor_turn_index
+    for turn_plan in slice_plan.turns:
+        assert turn_plan.turn_key == full_turn_by_idx[turn_plan.turn_index].turn_key
+
+    # Execute --turns 3-4 slice: ONLY Alex and Cara voices prepared; ONLY turns 3 & 4 synthesized!
+    provider_slice = FakeTTSProvider()
+    slice_res = PodcastPipeline(provider_slice).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "slice_3_4.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            turns_slice="3-4",
+        ),
+    )
+    assert [c["speaker"] for c in provider_slice.prepare_voice_calls] == ["Alex", "Cara"]
+    assert [t.turn_index for t in slice_res.turns] == [2, 3]
+    assert slice_res.cache_hits == 0
+    assert slice_res.cache_misses == 2
+    # Alex turn 3 is synthesized (turn 1 was anchor, not in slice); Cara turn 4 is her Tier 1 anchor reused!
+    assert [r["speaker"] for r in provider_slice.synthesize_calls] == ["Alex"]
+    assert (
+        len(slice_res.chapters) == 0
+    )  # Chapter marker sits BEFORE turn 3 so excluded by --turns 3-4
+
+    # Now execute --chapter "Core Architecture" (which covers turns 3-4 AND includes chapter marker):
+    # Both turns 3 & 4 must be 100% CACHE HITS from the --turns 3-4 run!
+    provider_ch = FakeTTSProvider()
+    ch_res = PodcastPipeline(provider_ch).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "chapter_2.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            chapter_filter="core architecture",
+        ),
+    )
+    assert ch_res.cache_hits == 2
+    assert ch_res.cache_misses == 0
+    assert len(provider_ch.prepare_voice_calls) == 0
+    assert len(provider_ch.synthesize_calls) == 0
+    assert [t.turn_index for t in ch_res.turns] == [2, 3]
+    assert len(ch_res.chapters) == 1
+    assert ch_res.chapters[0].title == "Core Architecture"
+
+    # Full episode run now gets 2 cache hits (turns 3-4) and only synthesizes turns 1, 2, 5!
+    provider_full = FakeTTSProvider()
+    full_res = PodcastPipeline(provider_full).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "full.wav",
+            cache_dir=cache_dir,
+            seed=42,
+        ),
+    )
+    assert full_res.cache_hits == 2
+    assert full_res.cache_misses == 3
+    assert len(full_res.turns) == 5
+
+
+def test_turn_seed_rerolling_bypasses_anchor_reuse_and_preserves_other_turn_cache(
+    tmp_path: Path,
+) -> None:
+    from podgen.exceptions import ConfigurationError
+
+    script = tmp_path / "reroll.txt"
+    script.write_text(
+        "Alex: Turn one is Alex's long clean anchor sentence for voice locking.\n"
+        "Ben: Turn two is Ben's long clean anchor sentence for voice locking.\n"
+        "Alex: Turn three is another full sentence from Alex for re-rolling.\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".podgen_cache"
+
+    # Invalid turn_seeds validation
+    with pytest.raises(ConfigurationError, match="out of bounds"):
+        PodcastPipeline(FakeTTSProvider()).plan(
+            script,
+            PipelineConfig(cache_dir=cache_dir, turn_seeds={0: 1}),
+        )
+    with pytest.raises(ConfigurationError, match="out of bounds"):
+        PodcastPipeline(FakeTTSProvider()).plan(
+            script,
+            PipelineConfig(cache_dir=cache_dir, turn_seeds={4: 1}),
+        )
+    with pytest.raises(ConfigurationError, match="non-negative"):
+        PodcastPipeline(FakeTTSProvider()).plan(
+            script,
+            PipelineConfig(cache_dir=cache_dir, turn_seeds={1: -5}),
+        )
+
+    # Initial baseline render with seed=10
+    p1 = FakeTTSProvider()
+    r1 = PodcastPipeline(p1).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "base.wav", cache_dir=cache_dir, seed=10),
+    )
+    assert r1.cache_hits == 0
+    assert r1.cache_misses == 3
+    # Turn 1 (Alex) & Turn 2 (Ben) reused their Tier 1 anchor audio, so only Turn 3 called synthesize().
+    assert len(p1.synthesize_calls) == 1
+    assert "Turn three" in p1.synthesize_calls[0]["text"]
+
+    # Re-roll Turn 3 with --turn-seed 3=999: Turns 1 & 2 MUST hit cache, ONLY Turn 3 synthesizes with seed=999!
+    p2 = FakeTTSProvider()
+    r2 = PodcastPipeline(p2).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "reroll3.wav",
+            cache_dir=cache_dir,
+            seed=10,
+            turn_seeds={3: 999},
+        ),
+    )
+    assert r2.cache_hits == 2
+    assert r2.cache_misses == 1
+    assert len(p2.synthesize_calls) == 1
+    assert p2.synthesize_calls[0]["seed"] == 999
+    assert "Turn three" in p2.synthesize_calls[0]["text"]
+
+    # Re-roll Turn 1 (Alex's anchor turn!) with --turn-seed 1=777:
+    # MUST bypass anchor_audio reuse and synthesize Turn 1 explicitly with seed=777!
+    p3 = FakeTTSProvider()
+    r3 = PodcastPipeline(p3).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "reroll1.wav",
+            cache_dir=cache_dir,
+            seed=10,
+            turn_seeds={1: 777},
+        ),
+    )
+    assert r3.cache_hits == 2  # Turns 2 & 3 hit cache!
+    assert r3.cache_misses == 1
+    assert len(p3.synthesize_calls) == 1
+    assert p3.synthesize_calls[0]["seed"] == 777
+    assert "Turn one" in p3.synthesize_calls[0]["text"]
+
+    # Inline @seed on Turn 1 also bypasses anchor reuse, and turn_seeds overrides @seed.
+    inline_script = tmp_path / "inline_seed.txt"
+    inline_script.write_text(
+        "@seed 55\n"
+        "Alex: Turn one with inline seed fifty five should bypass anchor reuse.\n"
+        "@seed reset\n"
+        "Alex: Turn two uses derived seed from episode seed.\n",
+        encoding="utf-8",
+    )
+    p4 = FakeTTSProvider()
+    PodcastPipeline(p4).run(
+        inline_script,
+        PipelineConfig(output_path=tmp_path / "inline.wav", no_cache=True, seed=10),
+    )
+    assert len(p4.synthesize_calls) == 2
+    assert p4.synthesize_calls[0]["seed"] == 55
+
+    # Explicit turn_seeds={1: 88} overrides inline @seed 55.
+    p5 = FakeTTSProvider()
+    PodcastPipeline(p5).run(
+        inline_script,
+        PipelineConfig(
+            output_path=tmp_path / "inline_override.wav",
+            no_cache=True,
+            seed=10,
+            turn_seeds={1: 88},
+        ),
+    )
+    assert p5.synthesize_calls[0]["seed"] == 88
+
+
+def test_lexicon_integration_transforms_tts_preserves_transcripts_and_surgical_cache(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "lex_ep.txt"
+    script.write_text(
+        "---\n"
+        'title: "Cloud Infrastructure"\n'
+        "pronunciations:\n"
+        '  Kubernetes: "koo-ber-net-eez"\n'
+        '  SQL: "sequel"\n'
+        "---\n"
+        "Alex: Welcome to our intro episode covering general systems architecture today.\n"
+        "Ben: We will keep turn two completely free of any lexicon terms at all.\n"
+        "Alex: Now let us deploy Kubernetes and query SQL with [laughter] joy.\n",
+        encoding="utf-8",
+    )
+    lex_file = tmp_path / "override.yaml"
+    lex_file.write_text('SQL: "ess-cue-ell"\n', encoding="utf-8")
+    cache_dir = tmp_path / ".podgen_cache"
+    show_notes_path = tmp_path / "notes.md"
+
+    # Run 1: frontmatter + lexicon_path (lexicon_path overrides SQL -> ess-cue-ell)
+    p1 = FakeTTSProvider()
+    res1 = PodcastPipeline(p1).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "lex1.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            lexicon_path=lex_file,
+            transcript_formats=("vtt",),
+            show_notes_path=show_notes_path,
+        ),
+    )
+    assert res1.cache_hits == 0
+    assert res1.cache_misses == 3
+    # Turn 3 was synthesized with transformed text (Kubernetes + ess-cue-ell) and preserved [laughter]
+    assert len(p1.synthesize_calls) == 1
+    assert "koo-ber-net-eez" in p1.synthesize_calls[0]["text"]
+    assert "ess-cue-ell" in p1.synthesize_calls[0]["text"]
+    assert "[laughter]" in p1.synthesize_calls[0]["text"]
+    assert "Kubernetes" not in p1.synthesize_calls[0]["text"]
+
+    # PipelineResult.turns and exported .vtt transcript preserve original readable spelling!
+    assert "Kubernetes" in res1.turns[2].text
+    assert "SQL" in res1.turns[2].text
+    assert "koo-ber-net-eez" not in res1.turns[2].text
+
+    vtt_text = res1.transcript_files["vtt"].read_text(encoding="utf-8")
+    assert "Kubernetes" in vtt_text
+    assert "SQL" in vtt_text
+    assert "koo-ber-net-eez" not in vtt_text
+
+    # Run 2: Direct Python API pronunciations overrides SQL -> "sequel-pro".
+    # ONLY Turn 3 should miss cache; Turns 1 & 2 MUST hit cache!
+    p2 = FakeTTSProvider()
+    res2 = PodcastPipeline(p2).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "lex2.wav",
+            cache_dir=cache_dir,
+            seed=42,
+            lexicon_path=lex_file,
+            pronunciations={"SQL": "sequel-pro"},
+        ),
+    )
+    assert res2.cache_hits == 2
+    assert res2.cache_misses == 1
+    assert len(p2.synthesize_calls) == 1
+    assert "sequel-pro" in p2.synthesize_calls[0]["text"]
+    assert "koo-ber-net-eez" in p2.synthesize_calls[0]["text"]
+
+
+def test_v21_public_reexports_and_version() -> None:
+    assert podgen.__version__ == "2.1.0"
+    for sym in (
+        "apply_lexicon",
+        "load_lexicon_file",
+        "merge_lexicons",
+        "normalize_lexicon",
+        "SUPPORTED_SCHEMA_TARGETS",
+        "export_schema",
+        "generate_schema",
+    ):
+        assert hasattr(podgen, sym)
+        assert sym in podgen.__all__

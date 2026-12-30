@@ -104,12 +104,12 @@ def _make_fake_omnivoice_model(
 
 def test_a1_cli_version(run_podgen) -> None:
     res = run_podgen(["--version"]).assert_ok()
-    assert "2.0.0" in res.stdout
+    assert "2.1.0" in res.stdout
 
 
 def test_a1_cli_help_lists_subcommands(run_podgen) -> None:
     res = run_podgen(["--help"]).assert_ok()
-    for subcmd in ("generate", "validate", "voices", "voice-create"):
+    for subcmd in ("generate", "validate", "voices", "voice-create", "schema"):
         assert subcmd in res.stdout
 
 
@@ -119,7 +119,7 @@ def test_a1_public_api_import_hygiene(run_python, tmp_path: Path) -> None:
 import logging, os, sys
 before_env = dict(os.environ)
 import podgen
-assert podgen.__version__ == "2.0.0"
+assert podgen.__version__ == "2.1.0"
 assert dict(os.environ) == before_env
 for forbidden in ("torch", "omnivoice", "click", "pydub", "mutagen"):
     assert forbidden not in sys.modules, f"Unexpected eager import: {forbidden}"

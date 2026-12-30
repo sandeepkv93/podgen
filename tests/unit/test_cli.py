@@ -299,9 +299,9 @@ def test_subprocess_import_purity_and_cli_version(tmp_path: Path, repo_root: Pat
         check=False,
     )
     assert proc_api.returncode == 0, proc_api.stderr
-    assert proc_api.stdout.strip() == __version__
+    assert proc_api.stdout.strip() == __version__ == "2.1.0"
 
-    # 2. `podgen validate` and `podgen voices` never import torch or omnivoice
+    # 2. `podgen validate`, `podgen voices`, and `podgen schema` never import torch or omnivoice
     script = repo_root / "example_script.txt"
     proc_cli = subprocess.run(
         [
@@ -314,6 +314,7 @@ def test_subprocess_import_purity_and_cli_version(tmp_path: Path, repo_root: Pat
                 "r1 = CliRunner().invoke(cli, ['--help']); assert r1.exit_code == 0; "
                 "r2 = CliRunner().invoke(cli, ['voices', '--json']); assert r2.exit_code == 0; "
                 f"r3 = CliRunner().invoke(cli, ['validate', {str(script)!r}]); assert r3.exit_code == 0; "
+                "r4 = CliRunner().invoke(cli, ['schema', 'script']); assert r4.exit_code == 0; "
                 "bad = [m for m in ('torch', 'omnivoice', 'tn', 'dotenv') if m in sys.modules]; "
                 "assert not bad, bad"
             ),
@@ -1076,3 +1077,224 @@ def test_cli_generate_qc_flags_and_report(tmp_path: Path) -> None:
     strict_err = json.loads(res_strict.stdout)
     assert strict_err["error"] is True
     assert strict_err["error_type"] == "AudioProcessingError"
+
+
+def test_cli_schema_subcommand_stdout_and_file_export(tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    for target in ("script", "voices", "result", "lexicon"):
+        res = runner.invoke(cli, ["schema", target])
+        assert res.exit_code == 0, res.output
+        parsed = json.loads(res.stdout)
+        assert parsed["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+        assert parsed["$id"].endswith(f"/{target}.schema.json")
+
+    out_file = tmp_path / "schemas" / "script.schema.json"
+    res_file = runner.invoke(cli, ["schema", "SCRIPT", "-o", str(out_file)])
+    assert res_file.exit_code == 0, res_file.output
+    assert out_file.is_file()
+    assert "Exported script JSON Schema" in res_file.stdout
+    disk_schema = json.loads(out_file.read_text(encoding="utf-8"))
+    assert disk_schema["$id"].endswith("/script.schema.json")
+
+    res_bad = runner.invoke(cli, ["schema", "unknown"])
+    assert res_bad.exit_code == 2
+
+
+def test_cli_validate_lexicon_and_preview_tts(tmp_path: Path) -> None:
+    script = tmp_path / "ep.txt"
+    script.write_text(
+        "---\n"
+        'title: "Lexicon Preview"\n'
+        "pronunciations:\n"
+        '  Kubernetes: "koo-ber-net-eez"\n'
+        '  SQL: "sequel"\n'
+        "---\n"
+        "Alex: Hello everyone, welcome back to the show today.\n"
+        "Ben: Today we deploy Kubernetes and query SQL cleanly.\n",
+        encoding="utf-8",
+    )
+    lex_file = tmp_path / "lex.yaml"
+    lex_file.write_text('SQL: "ess-cue-ell"\n', encoding="utf-8")
+
+    runner = CliRunner()
+
+    # Human-readable preview
+    res_text = runner.invoke(
+        cli,
+        ["validate", str(script), "--lexicon", str(lex_file), "--preview-tts"],
+    )
+    assert res_text.exit_code == 0, res_text.output
+    assert "TTS Lexicon Previews (1 transformed turn(s)):" in res_text.stdout
+    assert "koo-ber-net-eez" in res_text.stdout
+    assert "ess-cue-ell" in res_text.stdout
+
+    # JSON output includes tts_previews when --preview-tts is set
+    res_json = runner.invoke(
+        cli,
+        ["validate", str(script), "--lexicon", str(lex_file), "--preview-tts", "--json"],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["valid"] is True
+    assert len(payload["tts_previews"]) == 1
+    preview = payload["tts_previews"][0]
+    assert preview["turn_number"] == 2
+    assert preview["speaker"] == "Ben"
+    assert "Kubernetes" in preview["original_text"]
+    assert "koo-ber-net-eez" in preview["tts_text"]
+    assert "ess-cue-ell" in preview["tts_text"]
+
+    # Without --preview-tts, JSON output does not add tts_previews
+    res_plain_json = runner.invoke(cli, ["validate", str(script), "--json"])
+    assert res_plain_json.exit_code == 0, res_plain_json.output
+    assert "tts_previews" not in json.loads(res_plain_json.stdout)
+
+    # Missing lexicon file returns exit code 1 with structured error
+    res_missing = runner.invoke(
+        cli,
+        ["validate", str(script), "--lexicon", str(tmp_path / "nope.yaml"), "--json"],
+    )
+    assert res_missing.exit_code == 1
+    err = json.loads(res_missing.stdout)
+    assert err["error"] is True
+    assert err["error_type"] == "ConfigurationError"
+
+
+def test_cli_generate_turns_chapter_turn_seed_and_lexicon(tmp_path: Path) -> None:
+    script = tmp_path / "ep_v21.txt"
+    script.write_text(
+        "@chapter Intro\n"
+        "Alex: Welcome to our first chapter introducing Kubernetes basics today.\n"
+        "Ben: Glad to be here for the opening discussion with Alex.\n"
+        "@chapter Deep Dive\n"
+        "Alex: Now let us dive deep into Kubernetes scheduling and storage.\n"
+        "Ben: That sounds great, let us wrap up this chapter cleanly.\n",
+        encoding="utf-8",
+    )
+    lex_file = tmp_path / "lex.json"
+    lex_file.write_text(json.dumps({"Kubernetes": "koo-ber-net-eez"}), encoding="utf-8")
+    cache_dir = tmp_path / ".podgen_cache"
+    runner = CliRunner()
+
+    # Dry-run with --turns 2-3 --turn-seed 3=77 --lexicon
+    res_plan = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--cache-dir",
+            str(cache_dir),
+            "--turns",
+            "2-3",
+            "--turn-seed",
+            "3=77",
+            "--lexicon",
+            str(lex_file),
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert res_plan.exit_code == 0, res_plan.output
+    plan_payload = json.loads(res_plan.stdout)
+    assert plan_payload["selected_turns"] == 2
+    assert plan_payload["total_turns"] == 4
+    assert plan_payload["slice_description"] == "turns 2-3"
+    assert [t["turn_index"] for t in plan_payload["turns"]] == [1, 2]
+
+    # Actual generate with --turns 3-4 --turn-seed 3=77 --lexicon + --transcript vtt
+    out_wav = tmp_path / "slice.wav"
+    res_gen = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--cache-dir",
+            str(cache_dir),
+            "--turns",
+            "3-4",
+            "--turn-seed",
+            "3=77",
+            "--lexicon",
+            str(lex_file),
+            "--transcript",
+            "vtt",
+            "-o",
+            str(out_wav),
+            "--json",
+        ],
+    )
+    assert res_gen.exit_code == 0, res_gen.output
+    gen_payload = json.loads(res_gen.stdout)
+    assert out_wav.is_file()
+    assert [t["turn_index"] for t in gen_payload["turns"]] == [2, 3]
+    vtt_text = Path(gen_payload["transcript_files"]["vtt"]).read_text(encoding="utf-8")
+    assert "Kubernetes" in vtt_text
+    assert "koo-ber-net-eez" not in vtt_text
+
+    # --chapter "Deep Dive" hits cache for Turn 4 and synthesizes Turn 3 (since Turn 3 had seed=77 above)
+    out_ch = tmp_path / "ch2.wav"
+    res_ch = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--cache-dir",
+            str(cache_dir),
+            "--chapter",
+            "Deep Dive",
+            "--lexicon",
+            str(lex_file),
+            "-o",
+            str(out_ch),
+            "--json",
+        ],
+    )
+    assert res_ch.exit_code == 0, res_ch.output
+    ch_payload = json.loads(res_ch.stdout)
+    assert ch_payload["cache_hits"] == 1
+    assert ch_payload["cache_misses"] == 1
+    assert [c["title"] for c in ch_payload["chapters"]] == ["Deep Dive"]
+
+    # Combining --turns and --chapter fails cleanly
+    res_conflict = runner.invoke(
+        cli,
+        [
+            "generate",
+            str(script),
+            "--provider",
+            "fake",
+            "--turns",
+            "1-2",
+            "--chapter",
+            "Intro",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert res_conflict.exit_code == 1
+    assert json.loads(res_conflict.stdout)["error_type"] == "ConfigurationError"
+
+    # Malformed --turn-seed fails cleanly
+    for bad_ts in ("bad", "0=42", "2=-1", "abc=1"):
+        res_bad_ts = runner.invoke(
+            cli,
+            [
+                "generate",
+                str(script),
+                "--provider",
+                "fake",
+                "--turn-seed",
+                bad_ts,
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert res_bad_ts.exit_code == 1
+        assert json.loads(res_bad_ts.stdout)["error_type"] == "ConfigurationError"

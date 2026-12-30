@@ -20,6 +20,7 @@ from podgen.config import (
     resolve_relative_path,
 )
 from podgen.exceptions import ConfigurationError, ScriptParseError, VoiceValidationError
+from podgen.lexicon import normalize_lexicon
 from podgen.models import (
     ChapterItem,
     EpisodeMetadata,
@@ -74,12 +75,13 @@ _METADATA_KEYS: frozenset[str] = frozenset(
         "speed",
         "pause_scale",
         "denoise",
+        "pronunciations",
     }
 )
 _FRONTMATTER_KEYS: frozenset[str] = _METADATA_KEYS | {"voices"}
 _STRUCTURED_TOP_KEYS: frozenset[str] = frozenset({"metadata", "voices", "items"})
 _TURN_ITEM_KEYS: frozenset[str] = frozenset(
-    {"type", "speaker", "text", "speed", "language", "line_no"}
+    {"type", "speaker", "text", "speed", "language", "seed", "line_no"}
 )
 _CHAPTER_ITEM_KEYS: frozenset[str] = frozenset({"type", "title", "line_no"})
 _PAUSE_ITEM_KEYS: frozenset[str] = frozenset({"type", "duration_s", "line_no"})
@@ -203,6 +205,7 @@ class _ActiveTurn:
     chunks: list[str]
     speed: float | None
     language: str | None
+    seed: int | None = None
 
 
 def _parse_optional_str(
@@ -319,6 +322,21 @@ def _parse_metadata_mapping(
             path=path,
         )
 
+    raw_pronunciations = raw.get("pronunciations")
+    pronunciations_tuple: tuple[tuple[str, str], ...] = ()
+    if raw_pronunciations is not None:
+        if not isinstance(raw_pronunciations, Mapping):
+            raise ScriptParseError(
+                "Metadata field 'pronunciations' must be a mapping of terms to spoken text, "
+                f"got {type(raw_pronunciations).__name__}.",
+                line=line,
+                path=path,
+            )
+        try:
+            pronunciations_tuple = tuple(normalize_lexicon(raw_pronunciations).items())
+        except ConfigurationError as exc:
+            raise ScriptParseError(str(exc), line=line, path=path) from exc
+
     try:
         return EpisodeMetadata(
             title=_parse_optional_str(raw.get("title"), field="title", line=line, path=path),
@@ -360,6 +378,7 @@ def _parse_metadata_mapping(
                 raw.get("pause_scale"), field="pause_scale", line=line, path=path
             ),
             denoise=raw_denoise,
+            pronunciations=pronunciations_tuple,
         )
     except ConfigurationError as exc:
         raise ScriptParseError(str(exc), line=line, path=path) from exc
@@ -642,6 +661,7 @@ class ScriptParser:
         active_turn: _ActiveTurn | None = None
         active_speed: float | None = None
         active_lang: str | None = None
+        active_seed: int | None = None
 
         def _flush_turn() -> None:
             nonlocal active_turn
@@ -661,6 +681,7 @@ class ScriptParser:
                     line_no=active_turn.start_line,
                     speed=active_turn.speed,
                     language=active_turn.language,
+                    seed=active_turn.seed,
                 )
             )
             active_turn = None
@@ -706,16 +727,17 @@ class ScriptParser:
                 active_turn.chunks.append(line.strip())
                 continue
 
-            # Step 5: Standalone directives (@pause, @sfx, @chapter, @speed, @lang).
+            # Step 5: Standalone directives (@pause, @sfx, @chapter, @speed, @lang, @seed).
             if line.lstrip().startswith("@"):
                 _flush_turn()
-                directive_item, active_speed, active_lang = self._parse_directive(
+                directive_item, active_speed, active_lang, active_seed = self._parse_directive(
                     line=line,
                     line_no=line_no,
                     base_dir=base_dir,
                     source_path=source_path,
                     active_speed=active_speed,
                     active_lang=active_lang,
+                    active_seed=active_seed,
                 )
                 if directive_item is not None:
                     items.append(directive_item)
@@ -747,6 +769,7 @@ class ScriptParser:
                     chunks=[first_chunk] if first_chunk else [],
                     speed=active_speed,
                     language=active_lang,
+                    seed=active_seed,
                 )
                 continue
 
@@ -926,6 +949,17 @@ class ScriptParser:
                             path=source_path,
                         )
                     lang = raw_lang.strip()
+                raw_seed = entry.get("seed")
+                seed: int | None = None
+                if raw_seed is not None:
+                    if not _is_strict_int(raw_seed) or raw_seed < 0:
+                        raise ScriptParseError(
+                            f"Turn item at index {idx} has invalid 'seed': {raw_seed!r}; "
+                            "expected non-negative integer.",
+                            line=err_line,
+                            path=source_path,
+                        )
+                    seed = raw_seed
                 try:
                     items.append(
                         ScriptTurn(
@@ -934,6 +968,7 @@ class ScriptParser:
                             line_no=raw_line,
                             speed=speed,
                             language=lang,
+                            seed=seed,
                         )
                     )
                 except ScriptParseError as exc:
@@ -1087,7 +1122,8 @@ class ScriptParser:
         source_path: Path | None,
         active_speed: float | None,
         active_lang: str | None,
-    ) -> tuple[ScriptItem | None, float | None, str | None]:
+        active_seed: int | None = None,
+    ) -> tuple[ScriptItem | None, float | None, str | None, int | None]:
         stripped = line.strip()
         parts = stripped.split(None, 1)
         kw = parts[0].lower()
@@ -1111,7 +1147,12 @@ class ScriptParser:
                     line=line_no,
                     path=source_path,
                 )
-            return PauseItem(duration_s=duration_s, line_no=line_no), active_speed, active_lang
+            return (
+                PauseItem(duration_s=duration_s, line_no=line_no),
+                active_speed,
+                active_lang,
+                active_seed,
+            )
 
         if kw == "@sfx":
             if not arg:
@@ -1207,6 +1248,7 @@ class ScriptParser:
                 SfxItem(path=sfx_path, gain_db=gain_db, mode=mode, line_no=line_no),
                 active_speed,
                 active_lang,
+                active_seed,
             )
 
         if kw == "@chapter":
@@ -1216,7 +1258,7 @@ class ScriptParser:
                     line=line_no,
                     path=source_path,
                 )
-            return ChapterItem(title=arg, line_no=line_no), active_speed, active_lang
+            return ChapterItem(title=arg, line_no=line_no), active_speed, active_lang, active_seed
 
         if kw == "@speed":
             if not arg:
@@ -1226,7 +1268,7 @@ class ScriptParser:
                     path=source_path,
                 )
             if arg.lower() == "reset":
-                return None, None, active_lang
+                return None, None, active_lang, active_seed
             try:
                 new_speed = float(arg)
             except ValueError as exc:
@@ -1241,7 +1283,7 @@ class ScriptParser:
                     line=line_no,
                     path=source_path,
                 )
-            return None, new_speed, active_lang
+            return None, new_speed, active_lang, active_seed
 
         if kw == "@lang":
             if not arg:
@@ -1251,12 +1293,36 @@ class ScriptParser:
                     path=source_path,
                 )
             if arg.lower() == "reset":
-                return None, active_speed, None
-            return None, active_speed, arg
+                return None, active_speed, None, active_seed
+            return None, active_speed, arg, active_seed
+
+        if kw == "@seed":
+            if not arg:
+                raise ScriptParseError(
+                    "Missing value in @seed directive; expected non-negative integer or 'reset'.",
+                    line=line_no,
+                    path=source_path,
+                )
+            if arg.lower() == "reset":
+                return None, active_speed, active_lang, None
+            if re.fullmatch(r"-?[0-9]+", arg) is None:
+                raise ScriptParseError(
+                    f"Invalid @seed value {arg!r}; expected non-negative integer or 'reset'.",
+                    line=line_no,
+                    path=source_path,
+                )
+            new_seed = int(arg)
+            if new_seed < 0:
+                raise ScriptParseError(
+                    f"@seed must be a non-negative integer, got {arg!r}.",
+                    line=line_no,
+                    path=source_path,
+                )
+            return None, active_speed, active_lang, new_seed
 
         raise ScriptParseError(
             f"Unknown directive '{parts[0]}'. "
-            "Supported directives: @pause, @sfx, @chapter, @speed, @lang.",
+            "Supported directives: @pause, @sfx, @chapter, @speed, @lang, @seed.",
             line=line_no,
             path=source_path,
         )
@@ -1543,6 +1609,7 @@ def _item_to_dict(item: ScriptItem) -> dict[str, Any]:
             "text": item.text,
             "speed": item.speed,
             "language": item.language,
+            "seed": item.seed,
             "line_no": item.line_no,
         }
     if isinstance(item, PauseItem):
@@ -1580,6 +1647,7 @@ def script_to_dict(script: ParsedScript) -> dict[str, Any]:
             "speed": meta.speed,
             "pause_scale": meta.pause_scale,
             "denoise": meta.denoise,
+            "pronunciations": dict(meta.pronunciations),
         },
         "voices": {
             speaker: _voice_profile_to_dict(profile) for speaker, profile in script.voices.items()

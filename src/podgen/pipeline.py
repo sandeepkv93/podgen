@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -51,6 +51,7 @@ from podgen.exceptions import (
     TTSSynthesisError,
     VoiceValidationError,
 )
+from podgen.lexicon import apply_lexicon, load_lexicon_file, merge_lexicons
 from podgen.models import (
     ChannelsOption,
     ChapterItem,
@@ -62,6 +63,7 @@ from podgen.models import (
     ProgressCallback,
     ProgressEvent,
     SampleRateOption,
+    ScriptItem,
     ScriptTurn,
     SfxItem,
     SpeakerPlan,
@@ -116,6 +118,7 @@ _VOICE_VALIDATION_CODES: frozenset[str] = frozenset(
 _OMNIVOICE_DEFAULT_MODEL = "k2-fsa/OmniVoice"
 _DEFAULT_SPEECH_SAMPLE_RATE = 24000
 _TEXT_PREVIEW_MAX_CHARS = 80
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 @dataclass(frozen=True)
@@ -157,6 +160,11 @@ class PipelineConfig:
     qc_profile: str | None = None
     qc_report_path: Path | str | None = None
     qc_strict: bool = False
+    turns_slice: str | None = None
+    chapter_filter: str | None = None
+    turn_seeds: Mapping[int, int] | None = None
+    lexicon_path: Path | str | None = None
+    pronunciations: Mapping[str, str] | None = None
 
 
 def slugify_chapter_title(title: str) -> str:
@@ -164,6 +172,204 @@ def slugify_chapter_title(title: str) -> str:
     raw = re.sub(r"[^\w]+", "-", title.lower(), flags=re.UNICODE).strip("-")
     slug = raw[:48].rstrip("-")
     return slug or "chapter"
+
+
+def parse_turns_slice(spec: str, total_turns: int) -> set[int]:
+    """Parse 1-based inclusive turn specs (e.g. ``'5'``, ``'2-4'``, ``'1,3-5'``) into 0-based indices."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ConfigurationError(
+            "Invalid '--turns' specification: value must be a non-empty string."
+        )
+    if isinstance(total_turns, bool) or not isinstance(total_turns, int) or total_turns < 1:
+        raise ConfigurationError(
+            f"Cannot apply '--turns' slice to a script with {total_turns} turn(s)."
+        )
+
+    selected: set[int] = set()
+    for raw_part in spec.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ConfigurationError(f"Invalid '--turns' specification {spec!r}: empty segment.")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2:
+                raise ConfigurationError(
+                    f"Invalid '--turns' range {part!r}; expected '<start>-<end>'."
+                )
+            start_str = bounds[0].strip()
+            end_str = bounds[1].strip()
+            if (
+                _ASCII_DIGITS_RE.fullmatch(start_str) is None
+                or _ASCII_DIGITS_RE.fullmatch(end_str) is None
+            ):
+                raise ConfigurationError(
+                    f"Invalid '--turns' range {part!r}; bounds must be positive integers."
+                )
+            start_num = int(start_str)
+            end_num = int(end_str)
+            if start_num < 1 or end_num < 1:
+                raise ConfigurationError(f"Turn range {part!r} must use 1-based indices >= 1.")
+            if start_num > end_num:
+                raise ConfigurationError(
+                    f"Invalid '--turns' range {part!r}: start ({start_num}) > end ({end_num})."
+                )
+            if end_num > total_turns:
+                raise ConfigurationError(
+                    f"Turn range {part!r} exceeds script turn count ({total_turns}); "
+                    f"valid range is 1..{total_turns}."
+                )
+            selected.update(range(start_num - 1, end_num))
+        else:
+            if _ASCII_DIGITS_RE.fullmatch(part) is None:
+                raise ConfigurationError(
+                    f"Invalid '--turns' token {part!r}; expected positive integer or '<start>-<end>'."
+                )
+            turn_num = int(part)
+            if turn_num < 1 or turn_num > total_turns:
+                raise ConfigurationError(
+                    f"Turn index {turn_num} is out of bounds for script with {total_turns} turn(s) "
+                    f"(valid range is 1..{total_turns})."
+                )
+            selected.add(turn_num - 1)
+
+    if not selected:
+        raise ConfigurationError(f"Invalid '--turns' specification {spec!r}: no turns selected.")
+    return selected
+
+
+def resolve_chapter_slice(
+    chapter_filter: str,
+    items: Sequence[ScriptItem],
+) -> tuple[set[int], tuple[int, int]]:
+    """Resolve a chapter filter (title or 1-based index) to ``(0-based turn indices, (start, end))``."""
+    if not isinstance(chapter_filter, str) or not chapter_filter.strip():
+        raise ConfigurationError("Invalid '--chapter' filter: value must be a non-empty string.")
+
+    needle = chapter_filter.strip()
+    needle_lower = needle.lower()
+
+    chapter_positions: list[tuple[int, ChapterItem]] = [
+        (idx, item) for idx, item in enumerate(items) if isinstance(item, ChapterItem)
+    ]
+    if not chapter_positions:
+        raise ConfigurationError(
+            f"Cannot select chapter {chapter_filter!r}: script declares no @chapter markers."
+        )
+
+    item_to_turn_idx: dict[int, int] = {}
+    turn_counter = 0
+    for idx, item in enumerate(items):
+        if isinstance(item, ScriptTurn):
+            item_to_turn_idx[idx] = turn_counter
+            turn_counter += 1
+
+    first_ch_idx = chapter_positions[0][0]
+    has_opening_turns = any(idx < first_ch_idx for idx in item_to_turn_idx)
+
+    matched_span: tuple[int, int] | None = None
+
+    # 1. Exact case-insensitive match against declared chapter titles.
+    for pos, (start_idx, ch_item) in enumerate(chapter_positions):
+        if ch_item.title.strip().lower() == needle_lower:
+            end_idx = (
+                chapter_positions[pos + 1][0] if pos + 1 < len(chapter_positions) else len(items)
+            )
+            matched_span = (start_idx, end_idx)
+            break
+
+    # 2. 1-based declared chapter index (or '0' for pre-chapter opening turns).
+    if matched_span is None and _ASCII_DIGITS_RE.fullmatch(needle) is not None:
+        ch_num = int(needle)
+        if 1 <= ch_num <= len(chapter_positions):
+            start_idx = chapter_positions[ch_num - 1][0]
+            end_idx = (
+                chapter_positions[ch_num][0] if ch_num < len(chapter_positions) else len(items)
+            )
+            matched_span = (start_idx, end_idx)
+        elif ch_num == 0 and has_opening_turns:
+            matched_span = (0, first_ch_idx)
+
+    # 3. Optional 'opening' alias when pre-chapter turns exist.
+    if matched_span is None and needle_lower == "opening" and has_opening_turns:
+        matched_span = (0, first_ch_idx)
+
+    if matched_span is None:
+        available = ", ".join(
+            f"{i}: {ch.title!r}" for i, (_, ch) in enumerate(chapter_positions, start=1)
+        )
+        if has_opening_turns:
+            available = f"0: 'Opening', {available}"
+        raise ConfigurationError(
+            f"Chapter {chapter_filter!r} not found. Available chapters: {available}."
+        )
+
+    span_start, span_end = matched_span
+    turn_indices = {
+        t_idx for item_idx, t_idx in item_to_turn_idx.items() if span_start <= item_idx < span_end
+    }
+    if not turn_indices:
+        raise ConfigurationError(
+            f"Chapter {chapter_filter!r} contains no dialogue turns to synthesize."
+        )
+    return turn_indices, (span_start, span_end)
+
+
+def _validate_turn_seeds(
+    turn_seeds: Mapping[int, int] | None,
+    total_turns: int,
+) -> dict[int, int]:
+    if turn_seeds is None:
+        return {}
+    if not isinstance(turn_seeds, Mapping):
+        raise ConfigurationError(
+            f"PipelineConfig 'turn_seeds' must be a mapping of 1-based turn index to seed, "
+            f"got {type(turn_seeds).__name__}."
+        )
+    validated: dict[int, int] = {}
+    for raw_turn, raw_seed in turn_seeds.items():
+        if isinstance(raw_turn, bool) or not isinstance(raw_turn, int):
+            raise ConfigurationError(
+                f"Invalid turn_seeds turn index {raw_turn!r}; expected 1-based integer."
+            )
+        if raw_turn < 1 or raw_turn > total_turns:
+            raise ConfigurationError(
+                f"turn_seeds index {raw_turn} is out of bounds for script with {total_turns} "
+                f"turn(s) (valid range is 1..{total_turns})."
+            )
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0:
+            raise ConfigurationError(
+                f"Invalid seed {raw_seed!r} for turn {raw_turn}; expected non-negative integer."
+            )
+        validated[raw_turn] = raw_seed
+    return validated
+
+
+def _compute_turns_item_indices(
+    items: Sequence[ScriptItem],
+    selected_turn_indices: frozenset[int],
+) -> frozenset[int]:
+    """Select item indices spanning first..last selected ScriptTurn (excluding unselected turns)."""
+    turn_item_positions: dict[int, int] = {}
+    turn_idx = 0
+    for item_idx, item in enumerate(items):
+        if isinstance(item, ScriptTurn):
+            turn_item_positions[turn_idx] = item_idx
+            turn_idx += 1
+
+    first_item_idx = min(turn_item_positions[ti] for ti in selected_turn_indices)
+    last_item_idx = max(turn_item_positions[ti] for ti in selected_turn_indices)
+
+    selected_items: set[int] = set()
+    curr_turn_idx = 0
+    for item_idx, item in enumerate(items):
+        is_turn = isinstance(item, ScriptTurn)
+        if first_item_idx <= item_idx <= last_item_idx and (
+            not is_turn or curr_turn_idx in selected_turn_indices
+        ):
+            selected_items.add(item_idx)
+        if is_turn:
+            curr_turn_idx += 1
+    return frozenset(selected_items)
 
 
 def _merge_pipeline_configs(
@@ -599,12 +805,14 @@ def _estimate_plan_geometry(
 
 def _estimate_episode_duration_s(
     parsed: ParsedScript,
-    turn_durations: list[float],
+    turn_durations: Mapping[int, float],
     *,
     pause_scale: float,
     intro_header: _AssetHeaderInfo | None,
     outro_header: _AssetHeaderInfo | None,
     sfx_headers: Mapping[int, _AssetHeaderInfo],
+    selected_item_indices: frozenset[int] | None = None,
+    selected_turn_indices: frozenset[int] | None = None,
 ) -> float:
     """Estimate total episode duration in seconds mirroring mixer pause and intro/outro rules."""
     mix_defaults = MixConfig(pause_scale=pause_scale)
@@ -615,15 +823,13 @@ def _estimate_episode_duration_s(
     turn_idx = 0
 
     for item_idx, item in enumerate(parsed.items):
-        if isinstance(item, ChapterItem):
-            if first_content_seen and prev_kind not in ("none", "chapter", "pause"):
-                total_s += mix_defaults.chapter_pause_s * mix_defaults.pause_scale
-            prev_kind = "chapter"
-        elif isinstance(item, PauseItem):
-            total_s += float(item.duration_s)
-            first_content_seen = True
-            prev_kind = "pause"
-        elif isinstance(item, ScriptTurn):
+        if isinstance(item, ScriptTurn):
+            curr_turn_idx = turn_idx
+            turn_idx += 1
+            if selected_item_indices is not None and item_idx not in selected_item_indices:
+                continue
+            if selected_turn_indices is not None and curr_turn_idx not in selected_turn_indices:
+                continue
             if prev_kind == "turn":
                 pause_dur = (
                     mix_defaults.same_speaker_pause_s
@@ -634,11 +840,23 @@ def _estimate_episode_duration_s(
             elif prev_kind == "sfx_insert":
                 total_s += mix_defaults.sfx_gap_s * mix_defaults.pause_scale
 
-            total_s += turn_durations[turn_idx]
-            turn_idx += 1
+            total_s += turn_durations[curr_turn_idx]
             first_content_seen = True
             prev_kind = "turn"
             prev_speaker = item.speaker
+            continue
+
+        if selected_item_indices is not None and item_idx not in selected_item_indices:
+            continue
+
+        if isinstance(item, ChapterItem):
+            if first_content_seen and prev_kind not in ("none", "chapter", "pause"):
+                total_s += mix_defaults.chapter_pause_s * mix_defaults.pause_scale
+            prev_kind = "chapter"
+        elif isinstance(item, PauseItem):
+            total_s += float(item.duration_s)
+            first_content_seen = True
+            prev_kind = "pause"
         elif isinstance(item, SfxItem):
             header = sfx_headers.get(item_idx)
             if header is None:
@@ -696,6 +914,7 @@ class _PreparedExecution:
     is_omnivoice_family: bool
     provider_fingerprint: str
     default_speech_sr: int
+    effective_lexicon: dict[str, str]
     speaker_canonical_instruct: dict[str, str | None]
     speaker_anchors: dict[str, AnchorSelection]
     speaker_anchor_seeds: dict[str, int | None]
@@ -706,7 +925,11 @@ class _PreparedExecution:
     turn_synth_texts: list[str]
     turn_occ_indices: list[int]
     turn_seeds: list[int | None]
+    turn_has_seed_override: list[bool]
     turn_keys: list[str]
+    selected_turn_indices: frozenset[int]
+    selected_item_indices: frozenset[int]
+    slice_description: str | None
 
 
 class PodcastPipeline:
@@ -859,6 +1082,25 @@ class PodcastPipeline:
                 f"PipelineConfig 'qc_strict' must be a bool, got {merged_cfg.qc_strict!r}."
             )
 
+        if merged_cfg.turns_slice is not None and merged_cfg.chapter_filter is not None:
+            raise ConfigurationError("Cannot combine '--turns' and '--chapter'.")
+
+        file_lexicon: dict[str, str] | None = None
+        if merged_cfg.lexicon_path is not None:
+            if (
+                not isinstance(merged_cfg.lexicon_path, (Path, str))
+                or not str(merged_cfg.lexicon_path).strip()
+            ):
+                raise ConfigurationError(
+                    "PipelineConfig 'lexicon_path' must be a non-empty Path or str."
+                )
+            resolved_lex_path = (
+                resolve_relative_path(merged_cfg.lexicon_path, cli_base_dir)
+                if cli_base_dir is not None
+                else Path(merged_cfg.lexicon_path)
+            )
+            file_lexicon = load_lexicon_file(resolved_lex_path)
+
         if emit_events:
             self._emit("validate", 0, 1, "Parsing and validating script...")
         if isinstance(script, ParsedScript):
@@ -876,6 +1118,12 @@ class PodcastPipeline:
             raise ConfigurationError(
                 f"{caller} expected Path, str, or ParsedScript, got {type(script).__name__}."
             )
+
+        effective_lexicon = merge_lexicons(
+            parsed.metadata.pronunciations,
+            file_lexicon,
+            merged_cfg.pronunciations,
+        )
 
         env_settings = self._settings if self._settings is not None else load_settings()
 
@@ -1088,6 +1336,44 @@ class PodcastPipeline:
 
             turns = parsed.turns
             speakers = parsed.speakers
+            validated_turn_seeds = _validate_turn_seeds(merged_cfg.turn_seeds, len(turns))
+
+            # Resolve slice indices (applied AFTER full-script anchor/seed/key computation).
+            slice_description: str | None = None
+            if merged_cfg.turns_slice is not None:
+                selected_turn_indices = frozenset(
+                    parse_turns_slice(merged_cfg.turns_slice, len(turns))
+                )
+                selected_item_indices = _compute_turns_item_indices(
+                    parsed.items, selected_turn_indices
+                )
+                slice_description = f"turns {merged_cfg.turns_slice.strip()}"
+            elif merged_cfg.chapter_filter is not None:
+                ch_turns, (ch_start, ch_end) = resolve_chapter_slice(
+                    merged_cfg.chapter_filter, parsed.items
+                )
+                selected_turn_indices = frozenset(ch_turns)
+                selected_item_indices = frozenset(range(ch_start, ch_end))
+                ch_head = parsed.items[ch_start]
+                if isinstance(ch_head, ChapterItem):
+                    slice_description = f"chapter {ch_head.title!r}"
+                else:
+                    slice_description = "chapter 'Opening'"
+            else:
+                selected_turn_indices = frozenset(range(len(turns)))
+                selected_item_indices = frozenset(range(len(parsed.items)))
+
+            # Apply pronunciation lexicon on the full script before anchor selection and hashing.
+            if effective_lexicon:
+                turn_tts_texts = [apply_lexicon(t.text, effective_lexicon) for t in turns]
+                anchor_turns = tuple(
+                    replace(t, text=tts_t) if tts_t != t.text else t
+                    for t, tts_t in zip(turns, turn_tts_texts, strict=True)
+                )
+            else:
+                turn_tts_texts = [t.text for t in turns]
+                anchor_turns = turns
+
             model_id = static_model_id
             asr_model_id = (
                 getattr(active_provider, "_asr_model", merged_cfg.asr_model)
@@ -1095,7 +1381,7 @@ class PodcastPipeline:
                 else merged_cfg.asr_model
             )
 
-            # Precompute speaker anchors, seeds, and prompt keys.
+            # Precompute speaker anchors, seeds, and prompt keys on the UNFILTERED FULL SCRIPT.
             speaker_canonical_instruct: dict[str, str | None] = {}
             speaker_anchors: dict[str, AnchorSelection] = {}
             speaker_anchor_seeds: dict[str, int | None] = {}
@@ -1114,7 +1400,7 @@ class PodcastPipeline:
                 speaker_canonical_instruct[spk] = canonical
 
                 default_spk_lang = prof.language if prof.language is not None else resolved.language
-                anchor_sel = select_anchor_for_speaker(turns, default_spk_lang, speaker=spk)
+                anchor_sel = select_anchor_for_speaker(anchor_turns, default_spk_lang, speaker=spk)
                 speaker_anchors[spk] = anchor_sel
 
                 eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
@@ -1162,6 +1448,7 @@ class PodcastPipeline:
             turn_synth_texts: list[str] = []
             turn_occ_indices: list[int] = []
             turn_seeds: list[int | None] = []
+            turn_has_seed_override: list[bool] = []
             turn_keys: list[str] = []
 
             for turn_idx, turn in enumerate(turns):
@@ -1171,16 +1458,26 @@ class PodcastPipeline:
                 seen_turn_counts[occ_key] = occ_idx + 1
 
                 eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
-                t_seed = (
-                    derive_turn_seed(eff_speaker_seed, turn.speaker, turn.text, occ_idx)
-                    if eff_speaker_seed is not None
-                    else None
-                )
+                one_based_turn = turn_idx + 1
+                if one_based_turn in validated_turn_seeds:
+                    t_seed: int | None = validated_turn_seeds[one_based_turn]
+                    has_seed_override = True
+                elif turn.seed is not None:
+                    t_seed = turn.seed
+                    has_seed_override = True
+                else:
+                    t_seed = (
+                        derive_turn_seed(eff_speaker_seed, turn.speaker, turn.text, occ_idx)
+                        if eff_speaker_seed is not None
+                        else None
+                    )
+                    has_seed_override = False
+
                 eff_speed = resolved.resolve_turn_speed(turn)
                 eff_lang = resolved.resolve_turn_language(turn)
                 eff_denoise = resolved.resolve_turn_denoise(turn.speaker)
                 synth_text = _sanitize_turn_text_for_provider(
-                    turn.text,
+                    turn_tts_texts[turn_idx],
                     caps,
                     provider_name=provider_name,
                     speaker=turn.speaker,
@@ -1216,6 +1513,7 @@ class PodcastPipeline:
                 turn_synth_texts.append(synth_text)
                 turn_occ_indices.append(occ_idx)
                 turn_seeds.append(t_seed)
+                turn_has_seed_override.append(has_seed_override)
                 turn_keys.append(t_key)
 
             return _PreparedExecution(
@@ -1241,6 +1539,7 @@ class PodcastPipeline:
                 is_omnivoice_family=is_omnivoice_family,
                 provider_fingerprint=provider_fingerprint,
                 default_speech_sr=default_speech_sr,
+                effective_lexicon=effective_lexicon,
                 speaker_canonical_instruct=speaker_canonical_instruct,
                 speaker_anchors=speaker_anchors,
                 speaker_anchor_seeds=speaker_anchor_seeds,
@@ -1251,7 +1550,11 @@ class PodcastPipeline:
                 turn_synth_texts=turn_synth_texts,
                 turn_occ_indices=turn_occ_indices,
                 turn_seeds=turn_seeds,
+                turn_has_seed_override=turn_has_seed_override,
                 turn_keys=turn_keys,
+                selected_turn_indices=selected_turn_indices,
+                selected_item_indices=selected_item_indices,
+                slice_description=slice_description,
             )
         except Exception:
             if owns_provider and active_provider is not None:
@@ -1285,6 +1588,12 @@ class PodcastPipeline:
         parsed = prep.parsed
         resolved = prep.resolved
         caps = prep.caps
+        selected_turn_indices = prep.selected_turn_indices
+        selected_item_indices = prep.selected_item_indices
+        ordered_selected_turns = sorted(selected_turn_indices)
+        selected_speakers = tuple(
+            dict.fromkeys(parsed.turns[idx].speaker for idx in ordered_selected_turns)
+        )
 
         # Probe asset existence and header geometry without decoding full waveforms into RAM.
         asset_headers: list[_AssetHeaderInfo] = []
@@ -1313,7 +1622,7 @@ class PodcastPipeline:
 
         sfx_headers: dict[int, _AssetHeaderInfo] = {}
         for item_idx, item in enumerate(parsed.items):
-            if isinstance(item, SfxItem):
+            if item_idx in selected_item_indices and isinstance(item, SfxItem):
                 sfx_header = _probe_asset_header(
                     item.path,
                     label="@sfx",
@@ -1334,7 +1643,7 @@ class PodcastPipeline:
         prompt_ext = caps.prompt_extension
 
         speaker_plans: list[SpeakerPlan] = []
-        for spk in parsed.speakers:
+        for spk in selected_speakers:
             prof = resolved.voices[spk]
             p_key = prep.speaker_prompt_keys[spk]
             prompt_cached = (
@@ -1361,11 +1670,12 @@ class PodcastPipeline:
             )
 
         turn_plans: list[TurnPlan] = []
-        turn_durations: list[float] = []
+        turn_durations: dict[int, float] = {}
         cache_hits = 0
         cache_misses = 0
 
-        for turn_idx, turn in enumerate(parsed.turns):
+        for turn_idx in ordered_selected_turns:
+            turn = parsed.turns[turn_idx]
             t_key = prep.turn_keys[turn_idx]
             cached_dur = _probe_cached_turn_duration(cache, t_key) if resolved.use_cache else None
             is_cached = cached_dur is not None
@@ -1379,7 +1689,7 @@ class PodcastPipeline:
                     prep.turn_synth_texts[turn_idx],
                     prep.turn_eff_speeds[turn_idx],
                 )
-            turn_durations.append(est_dur)
+            turn_durations[turn_idx] = est_dur
             turn_plans.append(
                 TurnPlan(
                     turn_index=turn_idx,
@@ -1401,6 +1711,13 @@ class PodcastPipeline:
             intro_header=intro_header,
             outro_header=outro_header,
             sfx_headers=sfx_headers,
+            selected_item_indices=selected_item_indices,
+            selected_turn_indices=selected_turn_indices,
+        )
+        selected_chapter_count = sum(
+            1
+            for item_idx, item in enumerate(parsed.items)
+            if item_idx in selected_item_indices and isinstance(item, ChapterItem)
         )
 
         return ExecutionPlan(
@@ -1419,9 +1736,12 @@ class PodcastPipeline:
             cache_hits=cache_hits,
             cache_misses=cache_misses,
             estimated_duration_s=estimated_total_s,
-            chapter_count=len(parsed.chapters),
+            chapter_count=selected_chapter_count,
             transcript_formats=prep.validated_transcript_formats,
             warnings=prep.report.warnings,
+            selected_turns=len(selected_turn_indices),
+            total_turns=len(parsed.turns),
+            slice_description=prep.slice_description,
         )
 
     def run(
@@ -1473,7 +1793,11 @@ class PodcastPipeline:
         turn_synth_texts = prep.turn_synth_texts
         turn_occ_indices = prep.turn_occ_indices
         turn_seeds = prep.turn_seeds
+        turn_has_seed_override = prep.turn_has_seed_override
         turn_keys = prep.turn_keys
+        selected_turn_indices = prep.selected_turn_indices
+        selected_item_indices = prep.selected_item_indices
+        ordered_selected_turns = sorted(selected_turn_indices)
 
         provider_closed = False
 
@@ -1504,7 +1828,7 @@ class PodcastPipeline:
 
             loaded_sfx: dict[int, SfxAudio] = {}
             for item_idx, item in enumerate(parsed.items):
-                if isinstance(item, SfxItem):
+                if item_idx in selected_item_indices and isinstance(item, SfxItem):
                     sfx_buf = _require_and_load_asset(
                         item.path,
                         label="@sfx",
@@ -1521,22 +1845,27 @@ class PodcastPipeline:
 
             turns = parsed.turns
             speakers = parsed.speakers
+            selected_speakers = tuple(
+                dict.fromkeys(turns[idx].speaker for idx in ordered_selected_turns)
+            )
             cache = PodgenCache(resolved.cache_dir)
 
-            # Step 1: Probe turn cache BEFORE touching TTS providers or model weights.
+            # Step 1: Probe turn cache ONLY for selected turns BEFORE touching TTS providers.
             cached_turn_buffers: list[AudioBuffer | None] = [None] * len(turns)
             cache_hits = 0
             cache_misses = 0
 
             if resolved.use_cache:
-                for idx, t_key in enumerate(turn_keys):
-                    cached_buf = cache.get_turn(t_key)
+                for idx in ordered_selected_turns:
+                    cached_buf = cache.get_turn(turn_keys[idx])
                     if cached_buf is not None:
                         cached_turn_buffers[idx] = cached_buf
                         cache_hits += 1
 
             speakers_with_misses: set[str] = {
-                turns[idx].speaker for idx in range(len(turns)) if cached_turn_buffers[idx] is None
+                turns[idx].speaker
+                for idx in ordered_selected_turns
+                if cached_turn_buffers[idx] is None
             }
 
             prompt_ext = caps.prompt_extension
@@ -1547,10 +1876,10 @@ class PodcastPipeline:
                 for spk in speakers
             }
 
-            # Check which speakers actually need prepare_voice() vs can be satisfied purely from cache.
+            # Check which selected speakers need prepare_voice() vs can be satisfied from cache.
             speakers_needing_prepare: list[str] = []
             cached_prompt_paths: dict[str, Path | None] = {}
-            for spk in speakers:
+            for spk in selected_speakers:
                 p_key = speaker_prompt_keys[spk]
                 cached_pt = (
                     cache.get_prompt_path(p_key, ext=prompt_ext)
@@ -1581,16 +1910,23 @@ class PodcastPipeline:
                 for idx, buf in enumerate(cached_turn_buffers)
             ]
             turn_errors: list[TurnError] = []
-            successful_turns = sum(1 for buf in cached_turn_buffers if buf is not None)
+            successful_turns = sum(
+                1 for idx in ordered_selected_turns if cached_turn_buffers[idx] is not None
+            )
 
             if not speakers_needing_prepare:
                 self._emit(
                     "voices",
-                    len(speakers),
-                    len(speakers),
+                    len(selected_speakers),
+                    len(selected_speakers),
                     "All voices and turns loaded from cache.",
                 )
-                self._emit("synthesize", len(turns), len(turns), "All turns loaded from cache.")
+                self._emit(
+                    "synthesize",
+                    len(ordered_selected_turns),
+                    len(ordered_selected_turns),
+                    "All turns loaded from cache.",
+                )
             else:
                 if active_provider is None:
                     reg = registry_instance if registry_instance is not None else ProviderRegistry()
@@ -1625,18 +1961,25 @@ class PodcastPipeline:
                         and anchor_sel.source_turn_index is not None
                     ):
                         src_idx = anchor_sel.source_turn_index
-                        src_buf = cached_turn_buffers[src_idx]
-                        if (
-                            src_buf is not None
-                            and abs(turn_eff_speeds[src_idx] - 1.0) <= 1e-6
-                            and turn_eff_langs[src_idx] == anchor_sel.language
-                            and turn_eff_denoise[src_idx] == eff_prof.denoise
-                        ):
-                            mono_anchor = src_buf.to_mono()
-                            cached_anchor_tuple = (
-                                mono_anchor.samples[:, 0],
-                                mono_anchor.sample_rate,
-                            )
+                        if not turn_has_seed_override[src_idx]:
+                            src_buf = cached_turn_buffers[src_idx]
+                            if (
+                                src_buf is None
+                                and resolved.use_cache
+                                and src_idx not in selected_turn_indices
+                            ):
+                                src_buf = cache.get_turn(turn_keys[src_idx])
+                            if (
+                                src_buf is not None
+                                and abs(turn_eff_speeds[src_idx] - 1.0) <= 1e-6
+                                and turn_eff_langs[src_idx] == anchor_sel.language
+                                and turn_eff_denoise[src_idx] == eff_prof.denoise
+                            ):
+                                mono_anchor = src_buf.to_mono()
+                                cached_anchor_tuple = (
+                                    mono_anchor.samples[:, 0],
+                                    mono_anchor.sample_rate,
+                                )
 
                     try:
                         handle = active_provider.prepare_voice(
@@ -1690,14 +2033,15 @@ class PodcastPipeline:
                     )
                     self._emit("voices", prep_idx, total_prep, voice_msg)
 
-                total_turns = len(turns)
-                for turn_idx, turn in enumerate(turns):
+                total_selected = len(ordered_selected_turns)
+                for pos, turn_idx in enumerate(ordered_selected_turns, start=1):
+                    turn = turns[turn_idx]
                     if cached_turn_buffers[turn_idx] is not None:
                         self._emit(
                             "synthesize",
-                            turn_idx + 1,
-                            total_turns,
-                            f"Turn {turn_idx + 1}/{total_turns} (cache hit)",
+                            pos,
+                            total_selected,
+                            f"Turn {turn_idx + 1}/{len(turns)} (cache hit)",
                         )
                         continue
 
@@ -1713,16 +2057,18 @@ class PodcastPipeline:
                     synth_text = turn_synth_texts[turn_idx]
                     occ_idx = turn_occ_indices[turn_idx]
                     t_seed = turn_seeds[turn_idx]
+                    has_seed_override = turn_has_seed_override[turn_idx]
                     t_key = turn_keys[turn_idx]
                     eff_speaker_seed = prof.seed if prof.seed is not None else resolved.seed
                     is_whisper = _is_whisper_profile(eff_prof, speaker_canonical_instruct[spk])
 
-                    # Reuse Tier 1 / Tier 2a anchor_audio directly when parameters match.
+                    # Reuse Tier 1 / Tier 2a anchor_audio directly only when parameters and seed match.
                     reused_anchor: AudioBuffer | None = None
                     if (
                         handle is not None
                         and not anchor_sel.is_calibration
                         and anchor_sel.source_turn_index == turn_idx
+                        and not has_seed_override
                         and abs(eff_speed - 1.0) <= 1e-6
                         and eff_lang == anchor_sel.language
                         and eff_denoise == eff_prof.denoise
@@ -1755,9 +2101,9 @@ class PodcastPipeline:
                             successful_turns += 1
                             self._emit(
                                 "synthesize",
-                                turn_idx + 1,
-                                total_turns,
-                                f"Turn {turn_idx + 1}/{total_turns} (anchor reused)",
+                                pos,
+                                total_selected,
+                                f"Turn {turn_idx + 1}/{len(turns)} (anchor reused)",
                             )
                             continue
 
@@ -1797,16 +2143,17 @@ class PodcastPipeline:
                             )
 
                         if best_anomalies and merged_cfg.qc_retry_attempts > 0:
+                            retry_base_seed = t_seed if has_seed_override else eff_speaker_seed
                             for attempt in range(1, merged_cfg.qc_retry_attempts + 1):
                                 retry_seed = (
                                     derive_turn_seed(
-                                        eff_speaker_seed,
+                                        retry_base_seed,
                                         spk,
                                         turn.text,
                                         occ_idx,
                                         attempt=attempt,
                                     )
-                                    if eff_speaker_seed is not None
+                                    if retry_base_seed is not None
                                     else None
                                 )
                                 retry_req = SynthesisRequest(
@@ -1914,9 +2261,9 @@ class PodcastPipeline:
 
                     self._emit(
                         "synthesize",
-                        turn_idx + 1,
-                        total_turns,
-                        f"Synthesized turn {turn_idx + 1}/{total_turns} ({spk}).",
+                        pos,
+                        total_selected,
+                        f"Synthesized turn {turn_idx + 1}/{len(turns)} ({spk}).",
                     )
 
             if owns_provider and active_provider is not None:
@@ -1926,9 +2273,10 @@ class PodcastPipeline:
             if owns_provider and active_provider is not None and not provider_closed:
                 active_provider.close()
 
-        if len(turns) > 0 and successful_turns == 0:
+        if len(ordered_selected_turns) > 0 and successful_turns == 0:
             raise TTSSynthesisError(
-                f"All {len(turns)} dialogue turns failed during synthesis; aborting export."
+                f"All {len(ordered_selected_turns)} dialogue turns failed during synthesis; "
+                "aborting export."
             )
 
         if turn_errors:
@@ -1937,22 +2285,25 @@ class PodcastPipeline:
                 len(turn_errors),
                 resolved.on_error,
                 successful_turns,
-                len(turns),
+                len(ordered_selected_turns),
             )
 
-        # Build timeline items preserving chapters, pauses, @sfx, and non-skipped turns.
+        # Build timeline items preserving selected chapters, pauses, @sfx, and non-skipped turns.
         timeline_items: list[TimelineItem] = []
         next_turn_idx = 0
         for item_idx, item in enumerate(parsed.items):
-            if isinstance(item, (ChapterItem, PauseItem)):
-                timeline_items.append(item)
-            elif isinstance(item, SfxItem):
-                timeline_items.append(loaded_sfx[item_idx])
-            elif isinstance(item, ScriptTurn):
-                t_audio = turn_results[next_turn_idx]
+            if isinstance(item, ScriptTurn):
+                curr_turn_idx = next_turn_idx
                 next_turn_idx += 1
-                if t_audio is not None:
-                    timeline_items.append(t_audio)
+                if item_idx in selected_item_indices and curr_turn_idx in selected_turn_indices:
+                    t_audio = turn_results[curr_turn_idx]
+                    if t_audio is not None:
+                        timeline_items.append(t_audio)
+            elif item_idx in selected_item_indices:
+                if isinstance(item, (ChapterItem, PauseItem)):
+                    timeline_items.append(item)
+                elif isinstance(item, SfxItem):
+                    timeline_items.append(loaded_sfx[item_idx])
 
         self._emit("mix", 0, 1, "Mixing and mastering audio timeline...")
         mix_config = MixConfig(
@@ -2107,5 +2458,7 @@ LiteralStage = Literal["validate", "voices", "synthesize", "mix", "master", "exp
 __all__ = [
     "PipelineConfig",
     "PodcastPipeline",
+    "parse_turns_slice",
+    "resolve_chapter_slice",
     "slugify_chapter_title",
 ]
