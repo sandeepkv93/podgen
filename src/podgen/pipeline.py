@@ -2149,7 +2149,7 @@ class PodcastPipeline:
                     if reused_anchor is not None:
                         anchor_anomalies = inspect_turn_audio(
                             reused_anchor,
-                            turn.text,
+                            synth_text,
                             speed=eff_speed,
                             is_whisper=is_whisper,
                         )
@@ -2207,7 +2207,7 @@ class PodcastPipeline:
                                 best_buf = time_stretch(best_buf, eff_speed)
                             best_anomalies = inspect_turn_audio(
                                 best_buf,
-                                turn.text,
+                                synth_text,
                                 speed=eff_speed,
                                 is_whisper=is_whisper,
                             )
@@ -2247,7 +2247,7 @@ class PodcastPipeline:
                                     cand_buf = time_stretch(cand_buf, eff_speed)
                                 cand_anomalies = inspect_turn_audio(
                                     cand_buf,
-                                    turn.text,
+                                    synth_text,
                                     speed=eff_speed,
                                     is_whisper=is_whisper,
                                 )

@@ -2046,3 +2046,127 @@ def test_stateful_custom_auto_provider_preserves_full_script_voice_on_slices(
         ("Alex", "auto_voice_0", "Turn one spoken by Alex."),
         ("Cara", "auto_voice_2", "Turn three spoken by Cara."),
     ]
+
+
+def test_qc_guard_uses_lexicon_transformed_text_while_preserving_transcripts(
+    tmp_path: Path,
+) -> None:
+    """inspect_turn_audio() must check duration against lexicon-transformed synth_text."""
+    from podgen.models import SynthesizedAudio, VoiceHandle
+
+    class _DurationControlledProvider(FakeTTSProvider):
+        def __init__(self, duration_by_substring: dict[str, float]) -> None:
+            super().__init__()
+            self._duration_by_substring = duration_by_substring
+            self.synth_texts: list[str] = []
+
+        def _make_clean_audio(self, duration_s: float) -> SynthesizedAudio:
+            n = round(duration_s * self.sample_rate)
+            t = np.arange(n, dtype=np.float32) / float(self.sample_rate)
+            # 220 Hz + 440 Hz clean speech-band tone (no clipping, no <65 Hz drone, non-silent).
+            samples = (
+                0.15 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+            ).astype(np.float32)
+            return SynthesizedAudio(samples=samples, sample_rate=self.sample_rate)
+
+        def _duration_for(self, text: str) -> float:
+            for needle, dur in self._duration_by_substring.items():
+                if needle in text:
+                    return dur
+            return 1.5
+
+        def prepare_voice(
+            self,
+            speaker: str,
+            profile: VoiceProfile,
+            *,
+            anchor_text: str | None = None,
+            anchor_language: str | None = None,
+            anchor_seed: int | None = None,
+            cached_prompt_path: Path | None = None,
+            cached_anchor_audio: Any = None,
+        ) -> VoiceHandle:
+            handle = super().prepare_voice(
+                speaker,
+                profile,
+                anchor_text=anchor_text,
+                anchor_language=anchor_language,
+                anchor_seed=anchor_seed,
+                cached_prompt_path=cached_prompt_path,
+                cached_anchor_audio=cached_anchor_audio,
+            )
+            if anchor_text is not None and handle.anchor_audio is not None:
+                return VoiceHandle(
+                    speaker=handle.speaker,
+                    provider_name=handle.provider_name,
+                    prompt_key=handle.prompt_key,
+                    mode=handle.mode,
+                    payload=handle.payload,
+                    anchor_text=handle.anchor_text,
+                    anchor_audio=self._make_clean_audio(self._duration_for(anchor_text)),
+                )
+            return handle
+
+        def synthesize(
+            self,
+            request: Any,
+            voice_handle: VoiceHandle | None = None,
+        ) -> SynthesizedAudio:
+            _ = voice_handle
+            self.synth_texts.append(request.text)
+            return self._make_clean_audio(self._duration_for(request.text))
+
+    # Turn 1 (anchor reuse path): 3 words originally -> max_dur=7.2s, expanded to 14 words -> max_dur=22.6s.
+    # 8.5s audio would fail DURATION_TOO_LONG against turn.text, but passes against synth_text!
+    # Turn 2 (synthesize path): 3 words originally -> max_dur=7.2s, expanded to 14 words -> 8.5s audio passes!
+    # Turn 3 (shortened synthesize path): 12 words originally -> min_dur=0.72s, shortened to 3 words -> min_dur=0.18s.
+    # 0.45s audio would fail DURATION_TOO_SHORT against turn.text, but passes against synth_text!
+    long_phrase = "one two three four five six seven eight nine ten eleven twelve"
+    expansion = "very long multi word spoken pronunciation expansion with twelve extra clear words"
+    script = tmp_path / "lex_qc.txt"
+    script.write_text(
+        f"Alex: Discuss ACRO now.\nAlex: Review ACRO again.\nBen: {long_phrase}\n",
+        encoding="utf-8",
+    )
+
+    provider = _DurationControlledProvider(
+        {
+            "Discuss very long": 8.5,
+            "Review very long": 8.5,
+            "brief ok line": 0.45,
+        }
+    )
+    res = PodcastPipeline(provider).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "lex_qc.wav",
+            no_cache=True,
+            seed=42,
+            qc_retry_attempts=2,
+            qc_strict=True,
+            qc_profile="mono_speech",
+            transcript_formats=("vtt",),
+            pronunciations={
+                "ACRO": expansion,
+                long_phrase: "brief ok line",
+            },
+        ),
+    )
+
+    # Turn 1 reused its anchor without falling back to synthesize(); Turn 2 & Turn 3 synthesized once (0 retries).
+    assert provider.synth_texts == [
+        f"Review {expansion} again.",
+        "brief ok line",
+    ]
+    # Transcripts & PipelineResult.turns preserve original readable spelling.
+    assert [t.text for t in res.turns] == [
+        "Discuss ACRO now.",
+        "Review ACRO again.",
+        long_phrase,
+    ]
+    vtt_text = res.transcript_files["vtt"].read_text(encoding="utf-8")
+    assert "Discuss ACRO now." in vtt_text
+    assert "Review ACRO again." in vtt_text
+    assert long_phrase in vtt_text
+    assert expansion not in vtt_text
+    assert "brief ok line" not in vtt_text
