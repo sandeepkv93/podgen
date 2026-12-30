@@ -1,8 +1,8 @@
-# PodGen v2.0 — OmniVoice AI Podcast Generator
+# PodGen v2.1 — OmniVoice AI Podcast Generator
 
 **PodGen** converts multi-speaker podcast scripts into broadcast-mastered audio episodes (`WAV`, `FLAC`, `OGG`, `MP3`, `M4A`, `OPUS`) powered by **[`k2-fsa/OmniVoice`](https://github.com/k2-fsa/OmniVoice)** and a pure-NumPy/SciPy float32 audio mastering engine.
 
-> **Breaking Change in v2.0.0:** PodGen v2.0 replaces the legacy `pydub`/ElevenLabs/Coqui/Bark/macOS-`say` architecture with a modern `src/podgen/` package (`requires-python >= 3.10`, tested on Python 3.10–3.13), subcommand CLI (`generate`, `validate`, `voices`, `voice-create`, `cache`, `doctor`, `qc`), two-level content-addressed caching, and ITU-R BS.1770-4 / EBU R128 loudness mastering.
+> **Breaking Change in v2.0.0:** PodGen v2.0 replaces the legacy `pydub`/ElevenLabs/Coqui/Bark/macOS-`say` architecture with a modern `src/podgen/` package (`requires-python >= 3.10`, tested on Python 3.10–3.13), subcommand CLI (`generate`, `validate`, `voices`, `voice-create`, `cache`, `doctor`, `qc`, `schema`), two-level content-addressed caching, and ITU-R BS.1770-4 / EBU R128 loudness mastering.
 
 ---
 
@@ -10,9 +10,10 @@
 
 - **Multi-Provider Synthesis (OmniVoice + Commercial-Safe OpenAI-Compatible HTTP + `fake`):** Supports `omnivoice` (Voice Design with 17 built-in presets, Zero-Shot Cloning `clone:<audio>`, and locked `.pt` profiles), a zero-dependency commercial-safe `openai` HTTP provider (OpenAI Speech API & OpenAI-compatible servers like Kokoro-FastAPI, Chatterbox, Speaches, vLLM-Omni), plus a deterministic zero-ML `fake` provider for CI and dry runs.
 - **Anchor-and-Clone Speaker Locking:** Automatically locks each speaker's timbre on a clean, language-native anchor turn (`VoiceClonePrompt`) so multi-turn episodes stay consistent even across mid-script `@lang` switches.
+- **Iterative Direction Workflow (v2.1):** Preview exact turn ranges (`--turns 12-18`, `--turns 1,3-5`) or single chapters (`--chapter "Deep Dive"` / `--chapter 2`) while preserving full-script speaker anchors and cache keys, re-roll individual turn prosody via `@seed <int|reset>` or `--turn-seed <TURN>=<SEED>`, and control pronunciation with `pronunciations:` frontmatter or `--lexicon <file>` (`podgen validate --preview-tts`) without altering transcripts or show notes.
 - **Broadcast Float32 DSP, EBU R128 QC & Pre-Cache Anomaly Guard:** In-house ITU-R BS.1770-4 / EBU R128 loudness metering (`-19 LUFS` mono speech-only, `-16 LUFS` stereo with music/SFX), single-pass 4× oversampled `-1.0 dBTP` true-peak limiting, non-clashing intro/background/outro ducking, pre-cache neural TTS anomaly detection with automatic seed-stepped retries (`--qc-retry`), and broadcast QC reports (`podgen qc`, `--qc-profile`, `--qc-report`, `--qc-strict`).
-- **Rich Multi-Format Scripts, Transcripts & Show Notes:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, inline `[laughter]`/`[sigh]`/CMU phoneme tags, sample-accurate transcripts (`--transcript vtt,srt,json,md`), and Markdown show notes (`--show-notes`).
-- **Automation-First CLI & Diagnostics:** Zero-model-load execution planning (`--dry-run`), structured machine-readable JSON output (`--json`), configurable stderr progress (`--progress bar|lines|jsonl|none`), environment diagnostics (`podgen doctor`), and two-level `.podgen_cache/` inspection/clearing (`podgen cache`).
+- **Rich Multi-Format Scripts, Transcripts, Show Notes & JSON Schemas:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, `@seed`, inline `[laughter]`/`[sigh]`/CMU phoneme tags, sample-accurate transcripts (`--transcript vtt,srt,json,md`), Markdown show notes (`--show-notes`), and Draft 2020-12 JSON Schemas (`podgen schema script|voices|result|lexicon`).
+- **Automation-First CLI & Diagnostics:** Run via `podgen` or `python -m podgen`, with zero-model-load execution planning (`--dry-run`), structured machine-readable JSON output (`--json`), configurable stderr progress (`--progress bar|lines|jsonl|none`), environment diagnostics (`podgen doctor`), and two-level `.podgen_cache/` inspection/clearing (`podgen cache`).
 - **Permissive Core Dependencies:** Only 6 MIT/BSD runtime dependencies (`click`, `numpy`, `scipy`, `soundfile`, `pyyaml`, `python-dotenv`). `WAV`, `FLAC`, and `OGG` work natively without `ffmpeg`.
 
 ---
@@ -156,6 +157,9 @@ target_lufs: -16.0
 speed: 1.0
 pause_scale: 1.0
 denoise: true
+pronunciations:
+  Kubernetes: "koo-ber-net-eez"
+  bass: "[B EY1 S]"
 voices:
   Alex:
     mode: design
@@ -166,7 +170,7 @@ voices:
     ref_text: "Good afternoon everyone, welcome back to the show."
 ---
 @chapter Introduction
-Alex: Welcome back to PodGen Radio! [laughter] Today we are exploring audio pipelines.
+Alex: Welcome back to PodGen Radio! [laughter] Today we are exploring Kubernetes audio pipelines.
   Note: indent continuation lines (such as "Note:") by 2+ spaces so they stay
   attached to Alex instead of being parsed as a new speaker label.
 
@@ -175,7 +179,9 @@ Alex: Welcome back to PodGen Radio! [laughter] Today we are exploring audio pipe
 
 @speed 1.15
 @lang es
+@seed 99
 Ben: Hola amigos, bienvenidos al episodio de hoy.
+@seed reset
 @speed reset
 @lang reset
 ```
@@ -185,7 +191,8 @@ Ben: Hola amigos, bienvenidos al episodio de hoy.
 - **Chapters:** `@chapter <Title>` or legacy `Segment <N>: <Title>`
 - **Pauses:** `@pause <float>[s|ms]` (`0 < duration <= 30.0s`, exact duration unscaled by `--pause-scale`)
 - **Sound Effects:** `@sfx <path> [gain=<dB>] [mode=insert|overlay]` (`gain` in `[-60.0, 12.0]` dB relative to `target_lufs`; `insert` reserves a timeline slot with `0.25s * pause_scale` neighbor gaps, `overlay` mixes at the next turn start or cursor)
-- **Sticky Speed / Language:** `@speed <0.25..4.0|reset>` and `@lang <code_or_name|reset>`
+- **Sticky Speed / Language / Seed:** `@speed <0.25..4.0|reset>`, `@lang <code_or_name|reset>`, and `@seed <int >= 0|reset>` (re-roll individual turns without affecting other cached turns)
+- **Pronunciation Lexicon:** Define `pronunciations:` in YAML frontmatter / structured metadata or pass `--lexicon lexicon.yaml` (`--lexicon` overrides frontmatter). Lexicon replacements apply strictly to TTS synthesis text (preserving existing `[...]` tags and keeping readable spelling in exported transcripts and show notes). Inspect transformed turns with `podgen validate <script> --lexicon lexicon.yaml --preview-tts`.
 - **Comments:** Full-line `# ...` comments (note: Markdown `##` headers are treated as comments, use `@chapter` for chapters)
 - **Inline Non-Verbal Tags (13):** `[laughter]`, `[sigh]`, `[confirmation-en]`, `[question-en]`, `[question-ah]`, `[question-oh]`, `[question-ei]`, `[question-yi]`, `[surprise-ah]`, `[surprise-oh]`, `[surprise-wa]`, `[surprise-yo]`, `[dissatisfaction-hnn]`
 - **Inline CMU ARPAbet Phonemes:** e.g. `[B EY1 S]`
@@ -208,11 +215,13 @@ uv run podgen validate episode.txt --export-json episode.json --strict
 
 ---
 
-## Caching & Turn 1 Anchor Behavior
+## Caching, Slice Previews & Turn 1 Anchor Behavior
 
 PodGen caches synthesized turns and locked voice prompts in `.podgen_cache/` (`turns/<sha256>.{wav,json}` and `prompts/<sha256>.{pt,json}`):
 
 - **Identical Re-Runs:** 100% cache hits skip both model loading and synthesis (`0` TTS calls).
+- **Slice Previews (`--turns`, `--chapter`):** Render a subset of turns (`--turns 12-18` or `--turns 1,3-5`) or a single chapter (`--chapter "Deep Dive"` or `--chapter 2`) while computing speaker anchors and cache keys on the full script first—so previewed turns warm and share the exact same cache as a full-episode render.
+- **Single-Turn Re-Rolls (`--turn-seed`, `@seed`):** Pass `--turn-seed 7=99` (repeatable) or insert `@seed 99` / `@seed reset` in the script to re-synthesize only that turn with a new RNG seed while hitting cache for all other turns (including overriding Turn 1 without reusing its locked anchor clip).
 - **Editing Turn 7 (or Later Turns):** Turns 1–6 hit cache while Turn 7 loads `<prompt_key>.pt` (or recovers the prompt from the cached Turn 1 WAV if `.pt` was deleted) and synthesizes only Turn 7 with the identical speaker timbre.
 - **Editing Turn 1 (or Anchor Turn):** For `design`/`auto` speakers with `lock_voice=True`, Turn 1 is normally the speaker's Tier 1 voice anchor. Editing Turn 1 generates a new anchor and therefore busts downstream turn keys for that speaker.
 - **Reusing Voices Across Episodes (`--save-voices-dir` / `voice-create`):** Export locked `.pt` profiles with `--save-voices-dir ./voices` (or `podgen voice-create -o alex.pt ...`) and reference them with `--voice "Alex=profile:voices/Alex.pt"` so every episode shares the exact same voice regardless of Turn 1 edits.
@@ -222,24 +231,27 @@ PodGen caches synthesized turns and locked voice prompts in `.podgen_cache/` (`t
 
 ## CLI & Python API Reference
 
+All subcommands can be invoked as `podgen <command>` or `python -m podgen <command>`.
+
 ### Subcommands
 
 | Command | Purpose |
 |---|---|
-| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode (`--provider omnivoice\|openai\|fake`, `--transcript`, `--show-notes`, `--dry-run`, `--json`, `--progress`, `--qc-retry`, `--qc-profile`, `--qc-report`, `--qc-strict`). |
-| `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--provider`, `--strict`, `--export-json`, `--json`). |
+| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode (`--provider omnivoice\|openai\|fake`, `--turns`, `--chapter`, `--turn-seed`, `--lexicon`, `--transcript`, `--show-notes`, `--dry-run`, `--json`, `--progress`, `--qc-retry`, `--qc-profile`, `--qc-report`, `--qc-strict`). |
+| `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--provider`, `--lexicon`, `--preview-tts`, `--strict`, `--export-json`, `--json`). |
 | `podgen voices` | List available TTS providers (with commercial-safety & license metadata), 17 presets, and 6 closed-vocabulary categories (`--json`). |
 | `podgen voice-create -o <OUT.pt>` | Create and save a reusable locked `.pt` voice profile (`--ref-audio`, `--design`, or `--preset`, optional `--audition <WAV>`, `--json`). |
 | `podgen cache` | Inspect or clear the `.podgen_cache/` turn and voice-prompt cache (`--clear`, `--turns-only`, `--prompts-only`, `--json`). |
 | `podgen doctor` | Diagnose Python version, core/optional dependencies, accelerator, `ffmpeg`, provider availability, and cache writability (`--cache-dir`, `--json`). |
 | `podgen qc <AUDIO_FILE>` | Evaluate an existing audio file against EBU R128 / podcast broadcast QC profiles (`--profile apple_podcasts\|ebu_r128\|mono_speech\|spotify`, `--json`). |
+| `podgen schema <TARGET> [-o <FILE>]` | Emit Draft 2020-12 JSON Schema for `script`, `voices`, `result`, or `lexicon` to stdout or atomically to `-o <FILE>`. |
 
 > **Migrating from v1:** Legacy root flags (`-s`, `--script`, `--speaker-map`, `--preview-voices`, `--export-json`) were removed in v2.0 and exit with code `2` and a migration hint.
 
 ### Configuration Precedence & `.env`
 
 Precedence (highest → lowest):
-1. Inline directives (`@speed`, `@lang`)
+1. Per-turn CLI overrides (`--turn-seed`) and inline directives (`@seed`, `@speed`, `@lang`)
 2. Per-speaker `VoiceProfile` settings
 3. Explicit CLI flags (`ParameterSource.COMMANDLINE` — omitted flags never override lower levels)
 4. Script YAML frontmatter / plain-text header lines

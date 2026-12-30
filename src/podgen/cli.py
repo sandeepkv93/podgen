@@ -1,4 +1,4 @@
-"""Click CLI for PodGen v2.0 (generate, validate, voices, voice-create, cache, doctor, qc)."""
+"""Click CLI for PodGen v2.1 (generate, validate, voices, voice-create, cache, doctor, qc, schema)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,6 +16,8 @@ import click
 
 from podgen import __version__
 from podgen.exceptions import ConfigurationError, PodgenError
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 _LEGACY_V1_FLAGS: frozenset[str] = frozenset(
     {"-s", "--script", "--speaker-map", "--preview-voices", "--export-json"}
@@ -37,6 +40,10 @@ _CLI_NON_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "qc_profile",
         "qc_report",
         "qc_strict",
+        "turns",
+        "chapter",
+        "turn_seed",
+        "lexicon",
         "dry_run",
         "as_json",
         "progress",
@@ -234,6 +241,11 @@ def _format_execution_plan(plan: Any) -> str:
             )
         ),
     ]
+    slice_desc = getattr(plan, "slice_description", None)
+    if slice_desc:
+        sel_count = getattr(plan, "selected_turns", len(plan.turns))
+        tot_count = getattr(plan, "total_turns", len(plan.turns))
+        lines.append(f"Slice: {slice_desc} ({sel_count}/{tot_count} turns)")
 
     if plan.speakers:
         lines.append("")
@@ -275,6 +287,37 @@ def _format_execution_plan(plan: Any) -> str:
             lines.append(f"  [{warning.code}] ({loc}): {warning.message}")
 
     return "\n".join(lines)
+
+
+def _parse_turn_seed_specs(specs: tuple[str, ...]) -> dict[int, int] | None:
+    """Parse repeatable ``--turn-seed <TURN>=<SEED>`` CLI specs into a 1-based mapping."""
+    if not specs:
+        return None
+    parsed: dict[int, int] = {}
+    for raw in specs:
+        if "=" not in raw:
+            raise ConfigurationError(
+                f"Invalid --turn-seed value {raw!r}; expected '<TURN>=<SEED>' (e.g. '3=42')."
+            )
+        raw_turn, raw_seed = raw.split("=", 1)
+        turn_str = raw_turn.strip()
+        seed_str = raw_seed.strip()
+        if _ASCII_DIGITS_RE.fullmatch(turn_str) is None:
+            raise ConfigurationError(
+                f"Invalid --turn-seed turn number in {raw!r}; expected 1-based integer >= 1."
+            )
+        if _ASCII_DIGITS_RE.fullmatch(seed_str) is None:
+            raise ConfigurationError(
+                f"Invalid --turn-seed seed value in {raw!r}; expected non-negative integer >= 0."
+            )
+        turn_num = int(turn_str)
+        seed_val = int(seed_str)
+        if turn_num < 1:
+            raise ConfigurationError(
+                f"Invalid --turn-seed {raw!r}: turn number must be >= 1, got {turn_num}."
+            )
+        parsed[turn_num] = seed_val
+    return parsed
 
 
 def _parse_cli_voices(
@@ -541,6 +584,30 @@ def cli() -> None:
     help="Reject turns with unresolved QC anomalies and fail if final broadcast QC fails.",
 )
 @click.option(
+    "--turns",
+    type=str,
+    default=None,
+    help="Render a 1-based turn slice preview (e.g. '12-18' or '1,3-5').",
+)
+@click.option(
+    "--chapter",
+    type=str,
+    default=None,
+    help="Render a single chapter preview by title or 1-based index.",
+)
+@click.option(
+    "--turn-seed",
+    multiple=True,
+    type=str,
+    help="Override RNG seed for a 1-based turn '<TURN>=<SEED>' (repeatable).",
+)
+@click.option(
+    "--lexicon",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="YAML or JSON pronunciation lexicon mapping terms to spoken/phonetic text.",
+)
+@click.option(
     "--cache-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=None,
@@ -596,6 +663,10 @@ def generate_cmd(
     qc_profile: str | None,
     qc_report: Path | None,
     qc_strict: bool,
+    turns: str | None,
+    chapter: str | None,
+    turn_seed: tuple[str, ...],
+    lexicon: Path | None,
     dry_run: bool,
     as_json: bool,
     progress: str,
@@ -638,6 +709,7 @@ def generate_cmd(
             default_denoise=default_denoise,
             defer_validation=True,
         )
+        parsed_turn_seeds = _parse_turn_seed_specs(turn_seed)
 
         raw_explicit = _explicit_cli_overrides(ctx, ctx.params)
         explicit_overrides = {
@@ -654,6 +726,10 @@ def generate_cmd(
             qc_profile=qc_profile.lower() if qc_profile is not None else None,
             qc_report_path=qc_report,
             qc_strict=qc_strict,
+            turns_slice=turns,
+            chapter_filter=chapter,
+            turn_seeds=parsed_turn_seeds,
+            lexicon_path=lexicon,
         )
 
         if dry_run:
@@ -750,6 +826,18 @@ def generate_cmd(
     help="YAML or JSON cast voices mapping file.",
 )
 @click.option(
+    "--lexicon",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="YAML or JSON pronunciation lexicon file to merge with script pronunciations.",
+)
+@click.option(
+    "--preview-tts",
+    is_flag=True,
+    default=False,
+    help="Preview turns transformed by the merged pronunciation lexicon.",
+)
+@click.option(
     "--export-json",
     type=click.Path(dir_okay=False, path_type=Path),
     default=None,
@@ -773,12 +861,15 @@ def validate_cmd(
     provider: str | None,
     voice: tuple[str, ...],
     voices: Path | None,
+    lexicon: Path | None,
+    preview_tts: bool,
     export_json: Path | None,
     strict: bool,
     as_json: bool,
 ) -> None:
     """Validate SCRIPT structure, assets, voice configs, and inline tags."""
     _sync_cli_log_stream()
+    tts_previews: list[dict[str, Any]] = []
     try:
         from podgen.config import validate_voice_profile
         from podgen.parser import export_script_json, parse_script, validate_script
@@ -793,6 +884,26 @@ def validate_cmd(
             instruct_validator=None,
             defer_preset_validation=True,
         )
+        if lexicon is not None or preview_tts:
+            from podgen.lexicon import apply_lexicon, load_lexicon_file, merge_lexicons
+
+            file_lexicon = load_lexicon_file(lexicon) if lexicon is not None else None
+            if preview_tts:
+                effective_lexicon = merge_lexicons(parsed.metadata.pronunciations, file_lexicon)
+                for turn_idx, turn in enumerate(parsed.turns):
+                    tts_text = apply_lexicon(turn.text, effective_lexicon)
+                    if tts_text != turn.text:
+                        tts_previews.append(
+                            {
+                                "turn_index": turn_idx,
+                                "turn_number": turn_idx + 1,
+                                "line_no": turn.line_no,
+                                "speaker": turn.speaker,
+                                "original_text": turn.text,
+                                "tts_text": tts_text,
+                            }
+                        )
+
         default_denoise = parsed.metadata.denoise if parsed.metadata.denoise is not None else True
         cast_voices, cli_voices = _parse_cli_voices(
             voices_file=voices,
@@ -861,7 +972,10 @@ def validate_cmd(
         sys.exit(1)
 
     if as_json:
-        click.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        payload = report.to_dict()
+        if preview_tts:
+            payload["tts_previews"] = tts_previews
+        click.echo(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         speakers_str = ", ".join(report.speakers) if report.speakers else "none"
         click.echo(
@@ -876,6 +990,16 @@ def validate_cmd(
                 loc_parts.append(f"speaker={issue.speaker}")
             loc = f" ({', '.join(loc_parts)})" if loc_parts else ""
             click.echo(f"  [{issue.severity.upper()}] {issue.code}{loc}: {issue.message}")
+        if preview_tts:
+            if tts_previews:
+                click.echo(f"\nTTS Lexicon Previews ({len(tts_previews)} transformed turn(s)):")
+                for item in tts_previews:
+                    click.echo(
+                        f"  [{item['turn_number']:02d}] {item['speaker']}: "
+                        f"{item['original_text']!r} -> {item['tts_text']!r}"
+                    )
+            else:
+                click.echo("\nTTS Lexicon Previews: no turns transformed.")
 
     has_warnings = len(report.warnings) > 0
     if not report.valid or (strict and has_warnings):
@@ -1412,6 +1536,35 @@ def qc_cmd(audio_file: Path, profile: str, as_json: bool) -> None:
 
     if not report.passed:
         sys.exit(1)
+
+
+@cli.command("schema")
+@click.argument(
+    "target",
+    type=click.Choice(["script", "voices", "result", "lexicon"], case_sensitive=False),
+)
+@click.option(
+    "-o",
+    "--out",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Write JSON Schema atomically to PATH instead of printing to stdout.",
+)
+def schema_cmd(target: str, out: Path | None) -> None:
+    """Emit Draft 2020-12 JSON Schema for PodGen script, voices, result, or lexicon."""
+    _sync_cli_log_stream()
+    try:
+        from podgen.schemas import export_schema
+
+        payload = export_schema(target, out)
+    except PodgenError as exc:
+        _emit_error(exc, as_json=False)
+        sys.exit(1)
+
+    if out is not None:
+        click.echo(f"Exported {target.lower()} JSON Schema to {out}")
+    else:
+        click.echo(payload, nl=False)
 
 
 __all__ = ["PodgenGroup", "cli"]

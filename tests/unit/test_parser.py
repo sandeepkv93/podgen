@@ -671,3 +671,143 @@ class TestInlineTagsAndValidationReport:
         import podgen.parser as parser_mod
 
         assert not hasattr(parser_mod, "CMU_BRACKET_RE")
+
+
+class TestSeedDirectiveAndPronunciations:
+    """Unit tests for v2.1 @seed sticky directive and pronunciations lexicon metadata."""
+
+    def test_at_seed_sticky_reset_and_round_trip(self, tmp_path: Path) -> None:
+        text = (
+            "Alex: First turn uses default seed.\n"
+            "@seed 42\n"
+            "Ben: Second turn gets seed 42.\n"
+            "Alex: Third turn stays sticky at seed 42.\n"
+            "@seed 0\n"
+            "Ben: Fourth turn gets zero seed.\n"
+            "@seed reset\n"
+            "Alex: Fifth turn resets back to None.\n"
+        )
+        parsed = ScriptParser().parse_text(text)
+        assert [t.seed for t in parsed.turns] == [None, 42, 42, 0, None]
+
+        # Lossless JSON round-trip preserves turn.seed.
+        json_path = tmp_path / "seeds.json"
+        payload = export_script_json(parsed, json_path)
+        decoded = json.loads(payload)
+        assert [item["seed"] for item in decoded["items"]] == [None, 42, 42, 0, None]
+
+        reparsed = parse_script(json_path)
+        assert [t.seed for t in reparsed.turns] == [None, 42, 42, 0, None]
+
+    @pytest.mark.parametrize(
+        "bad_directive",
+        [
+            "@seed",
+            "@seed -1",
+            "@seed 3.14",
+            "@seed abc",
+            "@seed 12 34",
+            "@seed +5",
+        ],
+    )
+    def test_at_seed_invalid_values_raise_script_parse_error(self, bad_directive: str) -> None:
+        with pytest.raises(ScriptParseError) as exc_info:
+            ScriptParser().parse_text(f"{bad_directive}\nAlex: Hello.\n")
+        assert exc_info.value.line == 1
+
+    def test_unknown_directive_error_lists_at_seed(self) -> None:
+        with pytest.raises(ScriptParseError, match="@seed"):
+            ScriptParser().parse_text("@bogus 123\nAlex: Hello.\n")
+
+    def test_structured_turn_seed_validation(self) -> None:
+        valid = ScriptParser().parse_structured(
+            {
+                "items": [
+                    {"type": "turn", "speaker": "Alex", "text": "Hello.", "seed": 77},
+                    {"type": "turn", "speaker": "Ben", "text": "World.", "seed": None},
+                ]
+            }
+        )
+        assert [t.seed for t in valid.turns] == [77, None]
+
+        for bad_seed in (-1, True, False, 1.5, "42"):
+            with pytest.raises(ScriptParseError, match="seed"):
+                ScriptParser().parse_structured(
+                    {
+                        "items": [
+                            {"type": "turn", "speaker": "Alex", "text": "Hi.", "seed": bad_seed}
+                        ]
+                    }
+                )
+
+    def test_script_turn_model_validates_seed(self) -> None:
+        assert ScriptTurn(speaker="Alex", text="Hi.", line_no=1, seed=0).seed == 0
+        for bad_seed in (-1, True, 2.5, "7"):
+            with pytest.raises(ScriptParseError, match="seed"):
+                ScriptTurn(speaker="Alex", text="Hi.", line_no=3, seed=bad_seed)  # type: ignore[arg-type]
+
+    def test_pronunciations_frontmatter_and_structured_round_trip(self, tmp_path: Path) -> None:
+        script_text = (
+            "---\n"
+            'title: "Lexicon Episode"\n'
+            "pronunciations:\n"
+            '  " Kubernetes ": " koo-ber-net-eez "\n'
+            '  bass: "[B EY1 S]"\n'
+            "---\n"
+            "Alex: Deploying Kubernetes with heavy bass.\n"
+        )
+        parsed = ScriptParser().parse_text(script_text)
+        assert parsed.metadata.pronunciations == (
+            ("Kubernetes", "koo-ber-net-eez"),
+            ("bass", "[B EY1 S]"),
+        )
+
+        # Export lossless JSON and re-parse.
+        json_path = tmp_path / "lex.json"
+        payload = export_script_json(parsed, json_path)
+        decoded = json.loads(payload)
+        assert decoded["metadata"]["pronunciations"] == {
+            "Kubernetes": "koo-ber-net-eez",
+            "bass": "[B EY1 S]",
+        }
+
+        reparsed = parse_script(json_path)
+        assert reparsed.metadata.pronunciations == parsed.metadata.pronunciations
+
+        # YAML structured script with pronunciations.
+        yaml_path = tmp_path / "lex.yaml"
+        yaml_path.write_text(
+            "metadata:\n"
+            "  title: Structured Lex\n"
+            "  pronunciations:\n"
+            "    SQL: sequel\n"
+            "items:\n"
+            "  - type: turn\n"
+            "    speaker: Alex\n"
+            "    text: Query SQL tables.\n",
+            encoding="utf-8",
+        )
+        yaml_parsed = parse_script(yaml_path)
+        assert yaml_parsed.metadata.pronunciations == (("SQL", "sequel"),)
+
+    def test_pronunciations_invalid_frontmatter_raises_script_parse_error(self) -> None:
+        # Non-mapping pronunciations
+        with pytest.raises(ScriptParseError, match="pronunciations"):
+            ScriptParser().parse_text("---\npronunciations:\n  - SQL\n---\nAlex: Hello.\n")
+        # Bracket in key rejected by normalize_lexicon -> ScriptParseError
+        with pytest.raises(ScriptParseError):
+            ScriptParser().parse_text(
+                '---\npronunciations:\n  "[bad]": "good"\n---\nAlex: Hello.\n'
+            )
+        # Empty value rejected -> ScriptParseError
+        with pytest.raises(ScriptParseError):
+            ScriptParser().parse_text('---\npronunciations:\n  SQL: "   "\n---\nAlex: Hello.\n')
+
+    def test_episode_metadata_accepts_dict_and_tuple_pronunciations(self) -> None:
+        from podgen.models import EpisodeMetadata
+
+        meta_from_dict = EpisodeMetadata(pronunciations={" API ": " ay-pee-eye "})  # type: ignore[arg-type]
+        assert meta_from_dict.pronunciations == (("API", "ay-pee-eye"),)
+
+        meta_from_tuple = EpisodeMetadata(pronunciations=(("gRPC", "gee-are-pee-see"),))
+        assert meta_from_tuple.pronunciations == (("gRPC", "gee-are-pee-see"),)

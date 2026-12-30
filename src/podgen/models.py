@@ -17,6 +17,7 @@ from podgen.exceptions import (
     ScriptParseError,
     VoiceValidationError,
 )
+from podgen.lexicon import normalize_lexicon
 
 if TYPE_CHECKING:
     from podgen.audio.qc import AudioQCReport
@@ -428,6 +429,7 @@ class ScriptTurn:
     line_no: int
     speed: float | None = None
     language: str | None = None
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.line_no) or self.line_no < 0:
@@ -458,6 +460,11 @@ class ScriptTurn:
         ):
             raise ScriptParseError(
                 "ScriptTurn 'language' must be a non-empty string when provided.",
+                line=err_line,
+            )
+        if self.seed is not None and (not _is_strict_int(self.seed) or self.seed < 0):
+            raise ScriptParseError(
+                f"ScriptTurn 'seed' must be a non-negative integer, got {self.seed!r}.",
                 line=err_line,
             )
 
@@ -555,6 +562,7 @@ class EpisodeMetadata:
     speed: float | None = None
     pause_scale: float | None = None
     denoise: bool | None = None
+    pronunciations: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.target_lufs is not None:
@@ -585,6 +593,12 @@ class EpisodeMetadata:
             raise ConfigurationError(
                 f"EpisodeMetadata 'denoise' must be a bool or None, got {self.denoise!r}."
             )
+        raw_pron: Any = self.pronunciations
+        if raw_pron is None:
+            object.__setattr__(self, "pronunciations", ())
+        else:
+            normalized_pron = normalize_lexicon(raw_pron)
+            object.__setattr__(self, "pronunciations", tuple(normalized_pron.items()))
 
 
 @dataclass(frozen=True)
@@ -968,6 +982,9 @@ class ExecutionPlan:
     chapter_count: int
     transcript_formats: tuple[str, ...]
     warnings: tuple[ValidationIssue, ...]
+    selected_turns: int | None = None
+    total_turns: int | None = None
+    slice_description: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this execution plan into a JSON-compatible dictionary."""
@@ -990,6 +1007,9 @@ class ExecutionPlan:
             "chapter_count": self.chapter_count,
             "transcript_formats": list(self.transcript_formats),
             "warnings": [warning.to_dict() for warning in self.warnings],
+            "selected_turns": self.selected_turns,
+            "total_turns": self.total_turns,
+            "slice_description": self.slice_description,
         }
 
 

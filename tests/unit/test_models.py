@@ -397,7 +397,7 @@ class TestScriptAndReportModels:
 
 class TestPublicImportHygiene:
     def test_version_and_null_handler(self) -> None:
-        assert podgen.__version__ == "2.0.0"
+        assert podgen.__version__ == "2.1.0"
         podgen_logger = logging.getLogger("podgen")
         assert any(isinstance(h, logging.NullHandler) for h in podgen_logger.handlers)
 
@@ -432,7 +432,7 @@ class TestPublicImportHygiene:
         lines = proc.stdout.strip().splitlines()
         assert len(lines) == 1  # No extra stdout prints on import!
         payload = json.loads(lines[0])
-        assert payload["version"] == "2.0.0"
+        assert payload["version"] == "2.1.0"
         assert payload["forbidden"] == []
         assert payload["env_unchanged"] is True
         assert payload["has_null_handler"] is True

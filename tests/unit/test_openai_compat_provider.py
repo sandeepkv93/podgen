@@ -448,3 +448,102 @@ def test_cli_openai_generate_validate_voices_and_voice_create_gate(
         assert reqs[0]["body"]["voice"] == "shimmer"
         assert reqs[1]["body"]["voice"] == "coral"
         assert reqs[0]["body"]["model"] == "gpt-4o-mini-tts"
+
+
+def test_openai_select_auto_voice_and_slice_partial_cache_invariance(tmp_path: Path) -> None:
+    # 1. Direct select_auto_voice unit checks
+    assert [
+        OpenAICompatTTSProvider.select_auto_voice(i).voice_id
+        for i in range(len(OPENAI_AUTO_VOICES) + 1)
+    ] == [*OPENAI_AUTO_VOICES, OPENAI_AUTO_VOICES[0]]
+    p_echo = OpenAICompatTTSProvider.select_auto_voice(1, "en", denoise=False)
+    assert p_echo == VoiceProfile(mode="voice", voice_id="echo", denoise=False)
+
+    for bad_idx in (-1, True, False):
+        with pytest.raises(VoiceValidationError):
+            OpenAICompatTTSProvider.select_auto_voice(bad_idx)  # type: ignore[arg-type]
+
+    # 2. Pipeline invariance across Ben-only slice, subsequent full render, partial cache hit, and explicit Ben=auto
+    script = tmp_path / "two_speakers.txt"
+    script.write_text(
+        "Alex: Turn one opening remarks from Alex.\n"
+        "Ben: Turn two response from Ben.\n"
+        "Alex: Turn three follow up from Alex.\n"
+        "Ben: Turn four closing thoughts from Ben.\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".podgen_cache"
+
+    with _mock_openai_tts_server() as (base_url, reqs):
+        # (a) Fresh Ben-only slice (--turns 2) MUST assign Ben "echo" (index 1), NOT "alloy".
+        plan_slice = PodcastPipeline().plan(
+            script,
+            PipelineConfig(provider="openai", cache_dir=cache_dir, turns_slice="2"),
+        )
+        assert [s.speaker for s in plan_slice.speakers] == ["Ben"]
+        assert plan_slice.speakers[0].voice_id == "echo"
+
+        res_slice = PodcastPipeline(OpenAICompatTTSProvider(base_url=base_url, api_key="k")).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "ben_slice.wav",
+                cache_dir=cache_dir,
+                turns_slice="2",
+            ),
+        )
+        assert res_slice.cache_hits == 0
+        assert res_slice.cache_misses == 1
+        assert len(reqs) == 1
+        assert reqs[0]["body"]["voice"] == "echo"
+        assert "Turn two" in reqs[0]["body"]["input"]
+
+        # (b) Subsequent full render MUST hit Ben's cached Turn 2 ("echo") and synthesize
+        # Alex with "alloy" (Turns 1 & 3) and Ben Turn 4 with "echo".
+        reqs.clear()
+        res_full = PodcastPipeline(OpenAICompatTTSProvider(base_url=base_url, api_key="k")).run(
+            script,
+            PipelineConfig(output_path=tmp_path / "full.wav", cache_dir=cache_dir),
+        )
+        assert res_full.cache_hits == 1
+        assert res_full.cache_misses == 3
+        assert [(r["body"]["voice"], r["body"]["input"]) for r in reqs] == [
+            ("alloy", "Turn one opening remarks from Alex."),
+            ("alloy", "Turn three follow up from Alex."),
+            ("echo", "Turn four closing thoughts from Ben."),
+        ]
+
+        # (c) Partial cache hit: Alex Turns 1 & 3 + Ben Turn 2 hit cache, Ben Turn 4 edited -> still "echo"!
+        script.write_text(
+            "Alex: Turn one opening remarks from Alex.\n"
+            "Ben: Turn two response from Ben.\n"
+            "Alex: Turn three follow up from Alex.\n"
+            "Ben: Turn four revised closing thoughts from Ben.\n",
+            encoding="utf-8",
+        )
+        reqs.clear()
+        res_partial = PodcastPipeline(OpenAICompatTTSProvider(base_url=base_url, api_key="k")).run(
+            script,
+            PipelineConfig(output_path=tmp_path / "partial.wav", cache_dir=cache_dir),
+        )
+        assert res_partial.cache_hits == 3
+        assert res_partial.cache_misses == 1
+        assert len(reqs) == 1
+        assert reqs[0]["body"]["voice"] == "echo"
+        assert "revised" in reqs[0]["body"]["input"]
+
+        # (d) Explicit Ben=auto in a fresh Ben-only slice ALSO preserves full-script index ("echo").
+        reqs.clear()
+        res_explicit_auto = PodcastPipeline(
+            OpenAICompatTTSProvider(base_url=base_url, api_key="k")
+        ).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "ben_explicit_auto.wav",
+                no_cache=True,
+                turns_slice="2",
+                voices={"Ben": VoiceProfile(mode="auto")},
+            ),
+        )
+        assert res_explicit_auto.cache_misses == 1
+        assert len(reqs) == 1
+        assert reqs[0]["body"]["voice"] == "echo"

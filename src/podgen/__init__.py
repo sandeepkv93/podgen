@@ -1,4 +1,4 @@
-"""PodGen v2.0 — OmniVoice-powered multi-speaker podcast generator.
+"""PodGen v2.1 — OmniVoice-powered multi-speaker podcast generator.
 
 Importing ``podgen`` has strictly zero runtime side effects: no console output,
 no environment mutation, no ``.env`` loading, and no eager ``click``, ``torch``,
@@ -54,6 +54,12 @@ from podgen.exceptions import (
     TTSSynthesisError,
     VoiceValidationError,
 )
+from podgen.lexicon import (
+    apply_lexicon,
+    load_lexicon_file,
+    merge_lexicons,
+    normalize_lexicon,
+)
 from podgen.models import (
     ChannelsOption,
     ChapterItem,
@@ -92,6 +98,11 @@ from podgen.parser import (
     validate_script,
 )
 from podgen.pipeline import PipelineConfig, PodcastPipeline
+from podgen.schemas import (
+    SUPPORTED_SCHEMA_TARGETS,
+    export_schema,
+    generate_schema,
+)
 from podgen.transcripts import (
     SUPPORTED_TRANSCRIPT_FORMATS,
     clean_transcript_text,
@@ -113,7 +124,7 @@ from podgen.tts import (
     get_provider_capabilities,
 )
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 logging.getLogger("podgen").addHandler(logging.NullHandler())
 
@@ -123,6 +134,7 @@ __all__ = [
     "NEUTRAL_AUTO_CYCLE",
     "QC_PROFILES",
     "SPECIALTY_PRESET_NAMES",
+    "SUPPORTED_SCHEMA_TARGETS",
     "SUPPORTED_TRANSCRIPT_FORMATS",
     "AudioBuffer",
     "AudioExportError",
@@ -184,8 +196,10 @@ __all__ = [
     "VoiceProfile",
     "VoiceValidationError",
     "__version__",
+    "apply_lexicon",
     "clean_transcript_text",
     "evaluate_qc",
+    "export_schema",
     "export_script_json",
     "export_show_notes",
     "export_transcripts",
@@ -194,13 +208,17 @@ __all__ = [
     "format_show_notes",
     "format_srt",
     "format_vtt",
+    "generate_schema",
     "get_provider_capabilities",
     "inspect_turn_audio",
     "limit_true_peak_with_stats",
+    "load_lexicon_file",
     "load_settings",
     "load_voices_file",
     "master_audio_with_stats",
     "measure_ebu_r128_metrics",
+    "merge_lexicons",
+    "normalize_lexicon",
     "parse_script",
     "parse_voice_dict",
     "parse_voice_spec",
