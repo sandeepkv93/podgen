@@ -282,6 +282,31 @@ class OpenAICompatTTSProvider:
             prompt_extension=".pt",
         )
 
+    @classmethod
+    def select_auto_voice(
+        cls,
+        speaker_index: int,
+        language: str | None = None,
+        *,
+        denoise: bool = True,
+    ) -> VoiceProfile:
+        """Deterministically map the ``speaker_index``-th auto speaker to a concrete voice profile."""
+        _ = language
+        if (
+            isinstance(speaker_index, bool)
+            or not isinstance(speaker_index, int)
+            or speaker_index < 0
+        ):
+            raise VoiceValidationError(
+                f"speaker_index must be a non-negative integer, got {speaker_index!r}."
+            )
+        voice_id = OPENAI_AUTO_VOICES[speaker_index % len(OPENAI_AUTO_VOICES)]
+        return VoiceProfile(
+            mode="voice",
+            voice_id=voice_id,
+            denoise=denoise,
+        )
+
     def cache_fingerprint(self) -> str:
         """Return a stable endpoint fingerprint to isolate caches across base URLs."""
         return f"openai_compat:{self._base_url}"

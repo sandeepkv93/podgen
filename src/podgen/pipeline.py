@@ -1189,6 +1189,7 @@ class PodcastPipeline:
 
         try:
             validate_profile_fn: Any = None
+            select_auto_voice_fn: Any = None
             default_speech_sr = _DEFAULT_SPEECH_SAMPLE_RATE
             known_presets_for_validation: Any = None
 
@@ -1197,6 +1198,9 @@ class PodcastPipeline:
                     self._registry if self._registry is not None else ProviderRegistry()
                 )
                 provider_cls = registry_instance.get(resolved.provider)
+                static_auto_attr = inspect.getattr_static(provider_cls, "select_auto_voice", None)
+                if isinstance(static_auto_attr, (classmethod, staticmethod)):
+                    select_auto_voice_fn = getattr(provider_cls, "select_auto_voice", None)
                 if resolved.provider in {"omnivoice", "fake"} or not allow_provider_create:
                     (
                         provider_name,
@@ -1232,6 +1236,7 @@ class PodcastPipeline:
                 provider_presets = active_provider.list_presets()
                 is_omnivoice_family = provider_name in {"omnivoice", "fake"}
                 validate_profile_fn = getattr(active_provider, "validate_profile", None)
+                select_auto_voice_fn = getattr(active_provider, "select_auto_voice", None)
                 fp_fn = getattr(active_provider, "cache_fingerprint", None)
                 provider_fingerprint = str(fp_fn()) if callable(fp_fn) else ""
                 default_speech_sr = int(active_provider.sample_rate)
@@ -1243,6 +1248,43 @@ class PodcastPipeline:
                         getattr(active_provider, "model_id", resolved.model),
                     )
                 )
+
+            # Resolve provider-deterministic auto voice bindings in FULL-SCRIPT speaker order
+            # BEFORE cache-key hashing and slice filtering so slices and partial cache hits
+            # preserve the exact same auto voice assignments as a full render.
+            if callable(select_auto_voice_fn):
+                remapped_auto: dict[str, VoiceProfile] = dict(resolved.voices)
+                auto_idx = 0
+                auto_changed = False
+                for spk in parsed.speakers:
+                    prof = remapped_auto.get(spk)
+                    if prof is not None and prof.mode == "auto":
+                        eff_lang = prof.language if prof.language is not None else resolved.language
+                        selected = select_auto_voice_fn(
+                            auto_idx,
+                            eff_lang,
+                            denoise=prof.denoise,
+                        )
+                        if isinstance(selected, VoiceProfile):
+                            remapped_auto[spk] = replace(
+                                selected,
+                                language=(
+                                    prof.language
+                                    if prof.language is not None
+                                    else selected.language
+                                ),
+                                speed=prof.speed if prof.speed is not None else selected.speed,
+                                seed=prof.seed if prof.seed is not None else selected.seed,
+                                lock_voice=prof.lock_voice,
+                                denoise=prof.denoise,
+                                provider_options=(
+                                    prof.provider_options or selected.provider_options
+                                ),
+                            )
+                            auto_changed = True
+                        auto_idx += 1
+                if auto_changed:
+                    resolved = replace(resolved, voices=remapped_auto)
 
             # If an unmapped speaker got mode="auto" but this provider does not support "auto",
             # fall back to cycling the provider's own presets when "design" is supported.
@@ -1387,7 +1429,8 @@ class PodcastPipeline:
             speaker_anchor_seeds: dict[str, int | None] = {}
             speaker_prompt_keys: dict[str, str] = {}
 
-            for spk_idx, spk in enumerate(speakers):
+            auto_speaker_counter = 0
+            for spk in speakers:
                 prof = resolved.voices[spk]
                 if prof.preset is not None and not is_omnivoice_family and not provider_presets:
                     canonical: str | None = prof.preset
@@ -1414,10 +1457,11 @@ class PodcastPipeline:
                 prompt_fp = provider_fingerprint
                 if prof.mode == "auto" and not caps.supports_voice_profiles:
                     prompt_fp = (
-                        f"{provider_fingerprint}#auto_idx={spk_idx}"
+                        f"{provider_fingerprint}#auto_idx={auto_speaker_counter}"
                         if provider_fingerprint
-                        else f"auto_idx={spk_idx}"
+                        else f"auto_idx={auto_speaker_counter}"
                     )
+                    auto_speaker_counter += 1
 
                 speaker_prompt_keys[spk] = compute_prompt_key(
                     provider_name=provider_name,
@@ -1942,21 +1986,44 @@ class PodcastPipeline:
                 failed_prepare_errors: dict[
                     str, TTSSynthesisError | AudioProcessingError | RuntimeError
                 ] = {}
+                needed_prepare_set = set(speakers_needing_prepare)
+                prepare_sequence = list(speakers_needing_prepare)
+                if not caps.supports_voice_profiles:
+                    auto_needed_positions = [
+                        idx
+                        for idx, spk_name in enumerate(speakers)
+                        if spk_name in needed_prepare_set
+                        and resolved.voices[spk_name].mode == "auto"
+                    ]
+                    if auto_needed_positions:
+                        max_auto_pos = max(auto_needed_positions)
+                        prepare_sequence = [
+                            spk_name
+                            for idx, spk_name in enumerate(speakers)
+                            if spk_name in needed_prepare_set
+                            or (idx < max_auto_pos and resolved.voices[spk_name].mode == "auto")
+                        ]
+
                 total_prep = len(speakers_needing_prepare)
-                for prep_idx, spk in enumerate(speakers_needing_prepare, start=1):
-                    self._emit(
-                        "voices", prep_idx - 1, total_prep, f"Preparing voice for '{spk}'..."
-                    )
+                prep_idx = 0
+                for spk in prepare_sequence:
+                    is_needed_speaker = spk in needed_prepare_set
+                    if is_needed_speaker:
+                        prep_idx += 1
+                        self._emit(
+                            "voices", prep_idx - 1, total_prep, f"Preparing voice for '{spk}'..."
+                        )
                     prof = resolved.voices[spk]
                     eff_prof = replace(prof, denoise=resolved.resolve_turn_denoise(spk))
                     anchor_sel = speaker_anchors[spk]
                     anchor_seed = speaker_anchor_seeds[spk]
                     p_key = speaker_prompt_keys[spk]
-                    cached_pt = cached_prompt_paths[spk]
+                    cached_pt = cached_prompt_paths.get(spk)
 
                     cached_anchor_tuple: tuple[Any, int] | None = None
                     if (
-                        cached_pt is None
+                        is_needed_speaker
+                        and cached_pt is None
                         and not anchor_sel.is_calibration
                         and anchor_sel.source_turn_index is not None
                     ):
@@ -2004,6 +2071,9 @@ class PodcastPipeline:
                         )
                         failed_prepare_errors[spk] = exc
                         handle = None
+
+                    if not is_needed_speaker:
+                        continue
 
                     voice_handles[spk] = handle
 

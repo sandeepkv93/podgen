@@ -1906,3 +1906,143 @@ def test_v21_public_reexports_and_version() -> None:
     ):
         assert hasattr(podgen, sym)
         assert sym in podgen.__all__
+
+
+def test_stateful_custom_auto_provider_preserves_full_script_voice_on_slices(
+    tmp_path: Path,
+) -> None:
+    """Custom third-party provider without select_auto_voice keeps full-script auto voice indices."""
+    from podgen.models import SynthesizedAudio, VoiceHandle
+    from podgen.tts.base import ProviderCapabilities
+
+    class _StatefulAutoProvider:
+        def __init__(self) -> None:
+            self._auto_map: dict[str, str] = {}
+            self.prepared: list[tuple[str, str]] = []
+            self.synthesized: list[tuple[str, str, str]] = []
+
+        @property
+        def name(self) -> str:
+            return "stateful_custom"
+
+        @property
+        def supports_native_speed(self) -> bool:
+            return True
+
+        @property
+        def sample_rate(self) -> int:
+            return 24000
+
+        @classmethod
+        def is_available(cls) -> bool:
+            return True
+
+        @classmethod
+        def capabilities(cls) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                commercial_safe=True,
+                license_spdx="MIT",
+                supported_modes=frozenset({"auto", "voice"}),
+                supports_voice_profiles=False,
+                supports_nonverbal_tags=False,
+                supports_phonemes=False,
+                supports_concurrent_synthesis=True,
+            )
+
+        def list_presets(self) -> dict[str, VoicePreset]:
+            return {}
+
+        def prepare_voice(
+            self,
+            speaker: str,
+            profile: VoiceProfile,
+            *,
+            anchor_text: str | None = None,
+            anchor_language: str | None = None,
+            anchor_seed: int | None = None,
+            cached_prompt_path: Path | None = None,
+            cached_anchor_audio: Any = None,
+        ) -> VoiceHandle:
+            _ = (anchor_text, anchor_language, anchor_seed, cached_prompt_path, cached_anchor_audio)
+            if profile.mode == "auto":
+                if speaker not in self._auto_map:
+                    self._auto_map[speaker] = f"auto_voice_{len(self._auto_map)}"
+                voice_name = self._auto_map[speaker]
+            else:
+                voice_name = profile.voice_id or "default"
+            self.prepared.append((speaker, voice_name))
+            return VoiceHandle(
+                speaker=speaker,
+                provider_name=self.name,
+                prompt_key=f"custom:{voice_name}",
+                mode=profile.mode,
+                payload={"voice": voice_name},
+            )
+
+        def synthesize(
+            self,
+            request: SynthesisRequest,
+            voice_handle: VoiceHandle | None = None,
+        ) -> SynthesizedAudio:
+            voice_name = (
+                voice_handle.payload["voice"]
+                if voice_handle is not None and isinstance(voice_handle.payload, dict)
+                else "missing"
+            )
+            self.synthesized.append((request.speaker, voice_name, request.text))
+            t = np.linspace(0.0, 0.5, 12000, endpoint=False, dtype=np.float32)
+            samples = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+            return SynthesizedAudio(samples=samples, sample_rate=24000)
+
+        def save_voice_handle(self, handle: VoiceHandle, path: Path) -> None:
+            raise NotImplementedError
+
+        def load_voice_handle(self, path: Path, speaker: str, profile: VoiceProfile) -> VoiceHandle:
+            raise NotImplementedError
+
+        def close(self) -> None:
+            pass
+
+    script = tmp_path / "three_speakers.txt"
+    script.write_text(
+        "Alex: Turn one spoken by Alex.\n"
+        "Ben: Turn two spoken by Ben.\n"
+        "Cara: Turn three spoken by Cara.\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / ".podgen_cache"
+
+    # 1. Ben-only slice primes Alex in full-script order so Ben gets auto_voice_1 (NOT auto_voice_0)
+    #    and does NOT unnecessarily prepare Cara.
+    p_ben = _StatefulAutoProvider()
+    res_ben = PodcastPipeline(p_ben).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "ben.wav",
+            cache_dir=cache_dir,
+            turns_slice="2",
+        ),
+    )
+    assert res_ben.cache_hits == 0
+    assert res_ben.cache_misses == 1
+    assert p_ben.prepared == [("Alex", "auto_voice_0"), ("Ben", "auto_voice_1")]
+    assert p_ben.synthesized == [("Ben", "auto_voice_1", "Turn two spoken by Ben.")]
+
+    # 2. Subsequent full render hits Ben's cached Turn 2 and synthesizes Alex (auto_voice_0)
+    #    and Cara (auto_voice_2) while priming Ben in between so Cara gets auto_voice_2!
+    p_full = _StatefulAutoProvider()
+    res_full = PodcastPipeline(p_full).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "full.wav", cache_dir=cache_dir),
+    )
+    assert res_full.cache_hits == 1
+    assert res_full.cache_misses == 2
+    assert p_full.prepared == [
+        ("Alex", "auto_voice_0"),
+        ("Ben", "auto_voice_1"),
+        ("Cara", "auto_voice_2"),
+    ]
+    assert p_full.synthesized == [
+        ("Alex", "auto_voice_0", "Turn one spoken by Alex."),
+        ("Cara", "auto_voice_2", "Turn three spoken by Cara."),
+    ]
