@@ -11,6 +11,7 @@
 - **Multi-Provider Synthesis (OmniVoice + Commercial-Safe OpenAI-Compatible HTTP + `fake`):** Supports `omnivoice` (Voice Design with 17 built-in presets, Zero-Shot Cloning `clone:<audio>`, and locked `.pt` profiles), a zero-dependency commercial-safe `openai` HTTP provider (OpenAI Speech API & OpenAI-compatible servers like Kokoro-FastAPI, Chatterbox, Speaches, vLLM-Omni), plus a deterministic zero-ML `fake` provider for CI and dry runs.
 - **Anchor-and-Clone Speaker Locking:** Automatically locks each speaker's timbre on a clean, language-native anchor turn (`VoiceClonePrompt`) so multi-turn episodes stay consistent even across mid-script `@lang` switches.
 - **Iterative Direction Workflow (v2.1):** Preview exact turn ranges (`--turns 12-18`, `--turns 1,3-5`) or single chapters (`--chapter "Deep Dive"` / `--chapter 2`) while preserving full-script speaker anchors and cache keys, re-roll individual turn prosody via `@seed <int|reset>` or `--turn-seed <TURN>=<SEED>`, and control pronunciation with `pronunciations:` frontmatter or `--lexicon <file>` (`podgen validate --preview-tts`) without altering transcripts or show notes.
+- **Opt-In Parallel Turn Synthesis (`--jobs N` / `PODGEN_JOBS`):** Synthesize dialogue turns on up to 32 worker threads (default `1`, i.e. the unchanged sequential path) for providers that declare concurrent-synthesis support (`openai` and `fake`; not `omnivoice`, which falls back to sequential with a warning). Workers = `min(jobs, cache-miss turns)`; voice preparation stays sequential, cache hits never reach the provider, and turn order, transcripts, chapter timings, and `--on-error` semantics are identical to a sequential run.
 - **Broadcast Float32 DSP, EBU R128 QC & Pre-Cache Anomaly Guard:** In-house ITU-R BS.1770-4 / EBU R128 loudness metering (`-19 LUFS` mono speech-only, `-16 LUFS` stereo with music/SFX), single-pass 4× oversampled `-1.0 dBTP` true-peak limiting, non-clashing intro/background/outro ducking, pre-cache neural TTS anomaly detection with automatic seed-stepped retries (`--qc-retry`), and broadcast QC reports (`podgen qc`, `--qc-profile`, `--qc-report`, `--qc-strict`).
 - **Rich Multi-Format Scripts, Transcripts, Show Notes & JSON Schemas:** Plain-text/Markdown (with optional YAML frontmatter), YAML, and lossless round-trip JSON scripts with `@chapter`, `@pause`, `@sfx`, `@speed`, `@lang`, `@seed`, inline `[laughter]`/`[sigh]`/CMU phoneme tags, sample-accurate transcripts (`--transcript vtt,srt,json,md`), Markdown show notes (`--show-notes`), and Draft 2020-12 JSON Schemas (`podgen schema script|voices|result|lexicon`).
 - **Automation-First CLI & Diagnostics:** Run via `podgen` or `python -m podgen`, with zero-model-load execution planning (`--dry-run`), structured machine-readable JSON output (`--json`), configurable stderr progress (`--progress bar|lines|jsonl|none`), environment diagnostics (`podgen doctor`), and two-level `.podgen_cache/` inspection/clearing (`podgen cache`).
@@ -237,7 +238,7 @@ All subcommands can be invoked as `podgen <command>` or `python -m podgen <comma
 
 | Command | Purpose |
 |---|---|
-| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode (`--provider omnivoice\|openai\|fake`, `--turns`, `--chapter`, `--turn-seed`, `--lexicon`, `--transcript`, `--show-notes`, `--dry-run`, `--json`, `--progress`, `--qc-retry`, `--qc-profile`, `--qc-report`, `--qc-strict`). |
+| `podgen generate <SCRIPT> -o <OUT>` | Synthesize, mix, master, and export a podcast episode (`--provider omnivoice\|openai\|fake`, `--turns`, `--chapter`, `--turn-seed`, `--lexicon`, `--transcript`, `--show-notes`, `--dry-run`, `--json`, `--progress`, `--jobs`, `--qc-retry`, `--qc-profile`, `--qc-report`, `--qc-strict`). |
 | `podgen validate <SCRIPT>` | Validate script syntax, assets, voice attributes, and inline tags (`--provider`, `--lexicon`, `--preview-tts`, `--strict`, `--export-json`, `--json`). |
 | `podgen voices` | List available TTS providers (with commercial-safety & license metadata), 17 presets, and 6 closed-vocabulary categories (`--json`). |
 | `podgen voice-create -o <OUT.pt>` | Create and save a reusable locked `.pt` voice profile (`--ref-audio`, `--design`, or `--preset`, optional `--audition <WAV>`, `--json`). |
@@ -255,8 +256,10 @@ Precedence (highest → lowest):
 2. Per-speaker `VoiceProfile` settings
 3. Explicit CLI flags (`ParameterSource.COMMANDLINE` — omitted flags never override lower levels)
 4. Script YAML frontmatter / plain-text header lines
-5. Environment variables / `.env` (`PODGEN_PROVIDER`, `PODGEN_MODEL`, `PODGEN_DEVICE`, `PODGEN_DTYPE`, `PODGEN_LANGUAGE`, `PODGEN_SPEED`, `PODGEN_PAUSE_SCALE`, `PODGEN_TARGET_LUFS`, `PODGEN_NUM_STEP`, `PODGEN_CACHE_DIR`)
+5. Environment variables / `.env` (`PODGEN_PROVIDER`, `PODGEN_MODEL`, `PODGEN_DEVICE`, `PODGEN_DTYPE`, `PODGEN_LANGUAGE`, `PODGEN_SPEED`, `PODGEN_PAUSE_SCALE`, `PODGEN_TARGET_LUFS`, `PODGEN_NUM_STEP`, `PODGEN_JOBS`, `PODGEN_CACHE_DIR`)
 6. Built-in defaults
+
+> **Parallel synthesis (`--jobs N` / `PODGEN_JOBS`):** an execution knob, not an episode property, so it is **not** read from script frontmatter. It must be an integer in `[1, 32]` (default `1`); precedence is explicit `--jobs` flag (or `PipelineConfig(jobs=...)`) → `PODGEN_JOBS` → `1`. Parallelism only applies to providers whose capabilities declare `supports_concurrent_synthesis` (`openai`, `fake`); with `omnivoice` (or any provider that does not declare it) `--jobs > 1` logs a warning and runs sequentially (not an error). Effective workers are `min(jobs, number of turns that miss the cache)`. With `--on-error fail`, no new turns start after the first failure, in-flight turns finish, and the error from the lowest failed turn index is raised.
 
 ### Python API
 

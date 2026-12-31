@@ -9,11 +9,13 @@ import logging
 import os
 import re
 import shutil
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import soundfile as sf
 
@@ -146,6 +148,7 @@ class PipelineConfig:
     language: str | None = None
     denoise: bool | None = None
     num_step: int | None = None
+    jobs: int | None = None
     guidance_scale: float | None = None
     normalize_text: bool | None = None
     model: str | None = None
@@ -407,6 +410,7 @@ def _config_to_overrides(cfg: PipelineConfig) -> dict[str, Any]:
         "bg_music_db",
         "target_lufs",
         "num_step",
+        "jobs",
         "guidance_scale",
         "seed",
         "normalize_text",
@@ -886,6 +890,18 @@ def _coerce_anchor_buffer(raw_anchor: Any) -> AudioBuffer | None:
     if isinstance(raw_anchor, SynthesizedAudio):
         return AudioBuffer.from_synthesized(raw_anchor)
     return None
+
+
+@dataclass(frozen=True)
+class _TurnOutcome:
+    """Result of synthesizing one cache-miss turn, applied to shared state by the main thread."""
+
+    turn_idx: int
+    audio: TurnAudio | None
+    counts_success: bool
+    message: str
+    error: TurnError | None = None
+    exc: Exception | None = None
 
 
 @dataclass(frozen=True)
@@ -2104,18 +2120,30 @@ class PodcastPipeline:
                     self._emit("voices", prep_idx, total_prep, voice_msg)
 
                 total_selected = len(ordered_selected_turns)
-                for pos, turn_idx in enumerate(ordered_selected_turns, start=1):
-                    turn = turns[turn_idx]
-                    if cached_turn_buffers[turn_idx] is not None:
-                        self._emit(
-                            "synthesize",
-                            pos,
-                            total_selected,
-                            f"Turn {turn_idx + 1}/{len(turns)} (cache hit)",
-                        )
-                        continue
+                synth_provider: TTSProvider = active_provider
+                miss_turns = [
+                    idx for idx in ordered_selected_turns if cached_turn_buffers[idx] is None
+                ]
 
-                    cache_misses += 1
+                # Parallelism gate: only providers that declare concurrent-synthesis support
+                # may run turns on a worker pool; otherwise fall back to the sequential path.
+                workers = 1
+                if resolved.jobs > 1:
+                    if get_provider_capabilities(synth_provider).supports_concurrent_synthesis:
+                        workers = max(1, min(resolved.jobs, len(miss_turns)))
+                    else:
+                        logger.warning(
+                            "jobs=%d requested but provider '%s' does not support concurrent "
+                            "synthesis; falling back to sequential synthesis.",
+                            resolved.jobs,
+                            synth_provider.name,
+                        )
+
+                # Set once a failure that must stop the run is observed, so no new turn starts.
+                abort_event = threading.Event()
+
+                def _process_turn(turn_idx: int) -> _TurnOutcome:
+                    turn = turns[turn_idx]
                     spk = turn.speaker
                     prof = resolved.voices[spk]
                     eff_prof = replace(prof, denoise=resolved.resolve_turn_denoise(spk))
@@ -2161,26 +2189,23 @@ class PodcastPipeline:
                                     turn_buf,
                                     metadata={"speaker": spk, "line_no": turn.line_no},
                                 )
-                            turn_results[turn_idx] = TurnAudio(
-                                speaker=spk,
-                                buffer=turn_buf,
-                                turn_index=turn_idx,
-                                line_no=turn.line_no,
-                                text=turn.text,
+                            return _TurnOutcome(
+                                turn_idx=turn_idx,
+                                audio=TurnAudio(
+                                    speaker=spk,
+                                    buffer=turn_buf,
+                                    turn_index=turn_idx,
+                                    line_no=turn.line_no,
+                                    text=turn.text,
+                                ),
+                                counts_success=True,
+                                message=f"Turn {turn_idx + 1}/{len(turns)} (anchor reused)",
                             )
-                            successful_turns += 1
-                            self._emit(
-                                "synthesize",
-                                pos,
-                                total_selected,
-                                f"Turn {turn_idx + 1}/{len(turns)} (anchor reused)",
-                            )
-                            continue
 
                     try:
                         if spk in failed_prepare_errors:
                             raise failed_prepare_errors[spk]
-                        req_speed = eff_speed if active_provider.supports_native_speed else 1.0
+                        req_speed = eff_speed if synth_provider.supports_native_speed else 1.0
 
                         if reused_anchor is not None:
                             best_buf = reused_anchor
@@ -2198,10 +2223,10 @@ class PodcastPipeline:
                                 guidance_scale=resolved.guidance_scale,
                                 normalize_text=resolved.normalize_text,
                             )
-                            synth = active_provider.synthesize(req, handle)
+                            synth = synth_provider.synthesize(req, handle)
                             best_buf = AudioBuffer.from_synthesized(synth)
                             if (
-                                not active_provider.supports_native_speed
+                                not synth_provider.supports_native_speed
                                 and abs(eff_speed - 1.0) > 1e-6
                             ):
                                 best_buf = time_stretch(best_buf, eff_speed)
@@ -2238,10 +2263,10 @@ class PodcastPipeline:
                                     guidance_scale=resolved.guidance_scale,
                                     normalize_text=resolved.normalize_text,
                                 )
-                                retry_synth = active_provider.synthesize(retry_req, handle)
+                                retry_synth = synth_provider.synthesize(retry_req, handle)
                                 cand_buf = AudioBuffer.from_synthesized(retry_synth)
                                 if (
-                                    not active_provider.supports_native_speed
+                                    not synth_provider.supports_native_speed
                                     and abs(eff_speed - 1.0) > 1e-6
                                 ):
                                     cand_buf = time_stretch(cand_buf, eff_speed)
@@ -2285,15 +2310,22 @@ class PodcastPipeline:
                                 turn_buf,
                                 metadata={"speaker": spk, "line_no": turn.line_no},
                             )
-                        turn_results[turn_idx] = TurnAudio(
-                            speaker=spk,
-                            buffer=turn_buf,
-                            turn_index=turn_idx,
-                            line_no=turn.line_no,
-                            text=turn.text,
+                        return _TurnOutcome(
+                            turn_idx=turn_idx,
+                            audio=TurnAudio(
+                                speaker=spk,
+                                buffer=turn_buf,
+                                turn_index=turn_idx,
+                                line_no=turn.line_no,
+                                text=turn.text,
+                            ),
+                            counts_success=True,
+                            message=f"Synthesized turn {turn_idx + 1}/{len(turns)} ({spk}).",
                         )
-                        successful_turns += 1
                     except (TTSSynthesisError, AudioProcessingError, RuntimeError) as exc:
+                        if resolved.on_error == "fail":
+                            # Flag the abort before logging so no new turn can start after this.
+                            abort_event.set()
                         err_type = type(exc).__name__
                         logger.error(
                             "[ERROR] Turn %d (line %s, speaker=%r): %s: %s",
@@ -2303,38 +2335,133 @@ class PodcastPipeline:
                             err_type,
                             exc,
                         )
-                        turn_errors.append(
-                            TurnError(
-                                turn_index=turn_idx,
-                                line_no=turn.line_no,
-                                speaker=spk,
-                                error_type=err_type,
-                                message=str(exc),
-                            )
+                        turn_error = TurnError(
+                            turn_index=turn_idx,
+                            line_no=turn.line_no,
+                            speaker=spk,
+                            error_type=err_type,
+                            message=str(exc),
                         )
-                        if resolved.on_error == "fail":
-                            if isinstance(exc, (TTSSynthesisError, AudioProcessingError)):
-                                raise
-                            raise TTSSynthesisError(str(exc)) from exc
-                        if resolved.on_error == "skip":
-                            turn_results[turn_idx] = None
-                        else:
-                            # on_error == "silence": 2.0 s placeholder, never cached.
-                            turn_results[turn_idx] = TurnAudio(
+                        fallback: TurnAudio | None = None
+                        if resolved.on_error == "silence":
+                            # 2.0 s placeholder, never cached.
+                            fallback = TurnAudio(
                                 speaker=spk,
-                                buffer=AudioBuffer.silence(2.0, active_provider.sample_rate, 1),
+                                buffer=AudioBuffer.silence(2.0, synth_provider.sample_rate, 1),
                                 is_error_fallback=True,
                                 turn_index=turn_idx,
                                 line_no=turn.line_no,
                                 text=turn.text,
                             )
+                        return _TurnOutcome(
+                            turn_idx=turn_idx,
+                            audio=fallback,
+                            counts_success=False,
+                            message=f"Synthesized turn {turn_idx + 1}/{len(turns)} ({spk}).",
+                            error=turn_error,
+                            exc=exc,
+                        )
 
-                    self._emit(
-                        "synthesize",
-                        pos,
-                        total_selected,
-                        f"Synthesized turn {turn_idx + 1}/{len(turns)} ({spk}).",
+                def _record_outcome(outcome: _TurnOutcome) -> None:
+                    nonlocal successful_turns
+                    if outcome.error is not None:
+                        turn_errors.append(outcome.error)
+                    turn_results[outcome.turn_idx] = outcome.audio
+                    if outcome.counts_success:
+                        successful_turns += 1
+
+                def _raise_failure(exc: BaseException) -> NoReturn:
+                    if isinstance(exc, (TTSSynthesisError, AudioProcessingError)):
+                        raise exc
+                    if isinstance(exc, RuntimeError):
+                        raise TTSSynthesisError(str(exc)) from exc
+                    raise exc
+
+                if workers <= 1:
+                    for pos, turn_idx in enumerate(ordered_selected_turns, start=1):
+                        if cached_turn_buffers[turn_idx] is not None:
+                            self._emit(
+                                "synthesize",
+                                pos,
+                                total_selected,
+                                f"Turn {turn_idx + 1}/{len(turns)} (cache hit)",
+                            )
+                            continue
+
+                        cache_misses += 1
+                        outcome = _process_turn(turn_idx)
+                        _record_outcome(outcome)
+                        if outcome.exc is not None and resolved.on_error == "fail":
+                            _raise_failure(outcome.exc)
+                        self._emit("synthesize", pos, total_selected, outcome.message)
+                else:
+                    completed_count = 0
+                    for turn_idx in ordered_selected_turns:
+                        if cached_turn_buffers[turn_idx] is not None:
+                            completed_count += 1
+                            self._emit(
+                                "synthesize",
+                                completed_count,
+                                total_selected,
+                                f"Turn {turn_idx + 1}/{len(turns)} (cache hit)",
+                            )
+                    cache_misses += len(miss_turns)
+
+                    def _run_task(turn_idx: int) -> _TurnOutcome | None:
+                        if abort_event.is_set():
+                            return None
+                        try:
+                            return _process_turn(turn_idx)
+                        except BaseException:
+                            abort_event.set()
+                            raise
+
+                    fatal_failures: dict[int, BaseException] = {}
+                    executor = ThreadPoolExecutor(
+                        max_workers=workers, thread_name_prefix="podgen-synth"
                     )
+                    try:
+                        future_turns = {executor.submit(_run_task, idx): idx for idx in miss_turns}
+                        pending: set[Future[_TurnOutcome | None]] = set(future_turns)
+                        while pending:
+                            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                            for fut in sorted(done, key=lambda f: future_turns[f]):
+                                fut_turn_idx = future_turns[fut]
+                                if fut.cancelled():
+                                    continue
+                                try:
+                                    outcome_or_none = fut.result()
+                                except Exception as exc:
+                                    fatal_failures[fut_turn_idx] = exc
+                                    abort_event.set()
+                                    for other in pending:
+                                        other.cancel()
+                                    continue
+                                if outcome_or_none is None:
+                                    continue
+                                if outcome_or_none.exc is not None and resolved.on_error == "fail":
+                                    fatal_failures[fut_turn_idx] = outcome_or_none.exc
+                                    abort_event.set()
+                                    for other in pending:
+                                        other.cancel()
+                                    continue
+                                _record_outcome(outcome_or_none)
+                                completed_count += 1
+                                self._emit(
+                                    "synthesize",
+                                    completed_count,
+                                    total_selected,
+                                    outcome_or_none.message,
+                                )
+                    finally:
+                        # Always wait for in-flight turns (no orphan threads), including on
+                        # KeyboardInterrupt; queued turns that never started are dropped.
+                        abort_event.set()
+                        executor.shutdown(wait=True, cancel_futures=True)
+
+                    if fatal_failures:
+                        _raise_failure(fatal_failures[min(fatal_failures)])
+                    turn_errors.sort(key=lambda err: err.turn_index)
 
             if owns_provider and active_provider is not None:
                 active_provider.close()

@@ -253,7 +253,8 @@ class OpenAICompatTTSProvider:
 
     @property
     def sample_rate(self) -> int:
-        return self._sample_rate
+        with self._lock:
+            return self._sample_rate
 
     @property
     def base_url(self) -> str:
@@ -476,7 +477,8 @@ class OpenAICompatTTSProvider:
             ) from exc
 
         samples, sr = _decode_audio_bytes(raw_audio, response_format=response_format)
-        self._sample_rate = sr
+        with self._lock:
+            self._sample_rate = sr
         return SynthesizedAudio(samples=samples, sample_rate=sr)
 
     def save_voice_handle(self, handle: VoiceHandle, path: Path) -> None:
