@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -1431,3 +1433,198 @@ def test_cli_generate_dry_run_accepts_jobs_and_does_not_synthesize(
         cli, ["generate", str(script), "--provider", "fake", "--dry-run", "--jobs", "0"]
     )
     assert bad.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# podgen cache --prune
+# ---------------------------------------------------------------------------
+
+
+def _seed_cli_cache(cache_dir: Path) -> dict[str, tuple[Path, Path]]:
+    """Seed turns (110 B each) and prompts (220 B each) with known last-use ages."""
+    turns = cache_dir / "turns"
+    prompts = cache_dir / "prompts"
+    turns.mkdir(parents=True)
+    prompts.mkdir(parents=True)
+    now = time.time()
+    entries = {
+        "t_old": (turns / "t_old.wav", turns / "t_old.json", 100, 10, 40),
+        "t_new": (turns / "t_new.wav", turns / "t_new.json", 100, 10, 1),
+        "p_old": (prompts / "p_old.pt", prompts / "p_old.json", 200, 20, 60),
+        "p_new": (prompts / "p_new.pt", prompts / "p_new.json", 200, 20, 2),
+    }
+    out: dict[str, tuple[Path, Path]] = {}
+    for name, (data, meta, dsize, msize, age_days) in entries.items():
+        data.write_bytes(b"d" * dsize)
+        meta.write_bytes(b"m" * msize)
+        for path in (data, meta):
+            os.utime(path, (now - age_days * 86400, now - age_days * 86400))
+        out[name] = (data, meta)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("0", 0),
+        ("1048576", 1048576),
+        ("500B", 500),
+        ("1KB", 1000),
+        ("1KiB", 1024),
+        ("500MB", 500_000_000),
+        ("500MiB", 500 * 1024**2),
+        ("2GB", 2_000_000_000),
+        ("1.5GiB", int(1.5 * 1024**3)),
+        ("1.5gb", 1_500_000_000),
+        ("1tb", 10**12),
+        ("1TiB", 1024**4),
+        ("10 mb", 10_000_000),
+        ("  7 KiB ", 7168),
+        ("0.5KB", 500),
+        ("0.0001KB", 0),
+    ],
+)
+def test_cache_max_size_parsing_valid(text: str, expected: int) -> None:
+    from podgen.cli import _parse_size_bytes
+
+    assert _parse_size_bytes(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "abc", "-5", "-1MB", "1.5", "5 XB", "5K", "5MBB", "MB", "1,5MB", "1e3", "1.MB", "5 5MB"],
+)
+def test_cache_max_size_parsing_invalid_exits_nonzero_without_traceback(
+    tmp_path: Path, text: str
+) -> None:
+    from podgen.cli import _parse_size_bytes
+
+    runner = CliRunner()
+    cache_dir = tmp_path / ".podgen_cache"
+    seeded = _seed_cli_cache(cache_dir)
+    res = runner.invoke(
+        cli, ["cache", "--cache-dir", str(cache_dir), "--prune", f"--max-size={text}"]
+    )
+    assert res.exit_code != 0
+    assert "Traceback" not in res.output
+    assert "--max-size" in res.output
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+    assert all(p.exists() for pair in seeded.values() for p in pair)
+    with pytest.raises(Exception, match="--max-size"):
+        _parse_size_bytes(text)
+
+
+def test_cli_cache_prune_flag_rule_errors(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cache_dir = tmp_path / ".podgen_cache"
+    seeded = _seed_cli_cache(cache_dir)
+    base = ["cache", "--cache-dir", str(cache_dir)]
+
+    bad_invocations = [
+        ["--prune"],  # no budget
+        ["--prune", "--dry-run"],  # still no budget
+        ["--dry-run"],  # dry-run without prune
+        ["--dry-run", "--max-size", "1MB"],
+        ["--clear", "--prune", "--max-age-days", "1"],
+        ["--max-size", "1MB"],  # budget without prune
+        ["--max-age-days", "1"],
+        ["--clear", "--max-size", "1MB"],
+        ["--prune", "--max-age-days", "1", "--turns-only", "--prompts-only"],
+        ["--turns-only"],
+        ["--prompts-only", "--dry-run"],
+        ["--prune", "--max-age-days", "0"],
+        ["--prune", "--max-age-days", "-3"],
+        ["--prune", "--max-age-days", "nan"],
+    ]
+    for extra in bad_invocations:
+        res = runner.invoke(cli, [*base, *extra])
+        assert res.exit_code != 0, extra
+        assert "Traceback" not in res.output, extra
+        assert all(p.exists() for pair in seeded.values() for p in pair), extra
+
+    res_json = runner.invoke(cli, [*base, "--prune", "--json"])
+    assert res_json.exit_code == 1
+    assert "error" in json.loads(res_json.output)
+
+    # --clear and --turns-only keep working; --turns-only now also accepted with --prune.
+    res_ok = runner.invoke(
+        cli, [*base, "--prune", "--turns-only", "--max-size", "1GB", "--dry-run", "--json"]
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert json.loads(res_ok.output)["removed_turn_entries"] == 0
+    res_msg = runner.invoke(cli, [*base, "--turns-only"])
+    assert "--prune" in res_msg.output
+
+
+def test_cli_cache_prune_end_to_end_dry_run_then_real_human_and_json(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cache_dir = tmp_path / ".podgen_cache"
+    seeded = _seed_cli_cache(cache_dir)
+    base = ["cache", "--cache-dir", str(cache_dir)]
+    all_files = [p for pair in seeded.values() for p in pair]
+
+    # Dry run, human output: clearly marked, nothing deleted.
+    res_dry = runner.invoke(cli, [*base, "--prune", "--max-age-days", "30", "--dry-run"])
+    assert res_dry.exit_code == 0, res_dry.output
+    assert "Dry run" in res_dry.output
+    assert "would prune 1 turn(s), 1 prompt(s)" in res_dry.output
+    assert "Nothing was removed" in res_dry.output
+    assert all(p.exists() for p in all_files)
+
+    # Dry run, JSON output: result fields plus cache_dir.
+    res_dry_json = runner.invoke(
+        cli, [*base, "--prune", "--max-age-days", "30", "--dry-run", "--json"]
+    )
+    assert res_dry_json.exit_code == 0, res_dry_json.output
+    dry_payload = json.loads(res_dry_json.output)
+    assert dry_payload == {
+        "cache_dir": str(cache_dir),
+        "dry_run": True,
+        "removed_turn_entries": 1,
+        "removed_prompt_entries": 1,
+        "removed_orphan_files": 0,
+        "removed_tmp_files": 0,
+        "removed_bytes": 330,
+        "remaining_turn_entries": 1,
+        "remaining_prompt_entries": 1,
+        "remaining_bytes": 330,
+    }
+    assert all(p.exists() for p in all_files)
+
+    # Real run with the same budget removes exactly the dry-run set.
+    res_real = runner.invoke(cli, [*base, "--prune", "--max-age-days", "30", "--json"])
+    assert res_real.exit_code == 0, res_real.output
+    real_payload = json.loads(res_real.output)
+    assert real_payload == {**dry_payload, "dry_run": False}
+    assert not any(p.exists() for p in (*seeded["t_old"], *seeded["p_old"]))
+    assert all(p.exists() for p in (*seeded["t_new"], *seeded["p_new"]))
+
+    res_info = runner.invoke(cli, [*base, "--json"])
+    info = json.loads(res_info.output)
+    assert info["turn_entries"] == real_payload["remaining_turn_entries"]
+    assert info["prompt_entries"] == real_payload["remaining_prompt_entries"]
+    assert info["total_bytes"] == real_payload["remaining_bytes"]
+
+    # Size budget, human output, prompts-only: 220 B prompt budget already met -> no-op;
+    # turns-only 0 B budget evicts the remaining turn.
+    res_noop = runner.invoke(cli, [*base, "--prune", "--max-size", "220B", "--prompts-only"])
+    assert res_noop.exit_code == 0, res_noop.output
+    assert res_noop.output.startswith("Pruned 0 turn(s), 0 prompt(s)")
+    assert "Dry run" not in res_noop.output
+    res_turns = runner.invoke(cli, [*base, "--prune", "--max-size", "0", "--turns-only"])
+    assert res_turns.exit_code == 0, res_turns.output
+    assert res_turns.output.startswith("Pruned 1 turn(s), 0 prompt(s)")
+    assert not any(p.exists() for p in seeded["t_new"])
+    assert all(p.exists() for p in seeded["p_new"])
+
+
+def test_cli_cache_prune_nonexistent_dir_is_clean_zero(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cache_dir = tmp_path / "nope"
+    res = runner.invoke(
+        cli, ["cache", "--cache-dir", str(cache_dir), "--prune", "--max-size", "1MB", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["removed_bytes"] == 0 and payload["remaining_bytes"] == 0
+    assert not cache_dir.exists()

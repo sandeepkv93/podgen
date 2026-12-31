@@ -346,8 +346,10 @@ def test_t4_workload_json_pipeline_with_incremental_edit_and_ogg(
     r1_wavs = sorted(turns_dir.glob("*.wav"))
     assert len(r1_wavs) == 3
     past_ts = 1_700_000_000.0
+    inodes: dict[Path, int] = {}
     for f in turns_dir.iterdir():
         os.utime(f, (past_ts, past_ts))
+        inodes[f] = f.stat().st_ino
 
     # Edit turn 3 in JSON and re-render to OGG
     data = json.loads(json_script.read_text(encoding="utf-8"))
@@ -373,7 +375,7 @@ def test_t4_workload_json_pipeline_with_incremental_edit_and_ogg(
     info2 = read_audio_file(ogg2)
     assert abs(independent_lufs(info2.samples, info2.sample_rate) - (-19.0)) <= 1.2
     assert len(list(turns_dir.glob("*.wav"))) == 4
-    untouched = [w for w in r1_wavs if w.stat().st_mtime == pytest.approx(past_ts, abs=1.0)]
+    untouched = [w for w in r1_wavs if w.stat().st_ino == inodes[w]]
     assert len(untouched) >= 2
 
 

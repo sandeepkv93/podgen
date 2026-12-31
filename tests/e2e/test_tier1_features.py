@@ -1558,8 +1558,10 @@ def test_a10_cache_hit_and_turn_edit_invalidation(run_podgen, tmp_path: Path) ->
 
     # Deterministically backdate all cached files so mtime check detects re-writes
     past_ts = 1_700_000_000.0
+    inodes: dict[Path, int] = {}
     for f in list(turns_dir.iterdir()) + list(prompts_dir.iterdir()):
         os.utime(f, (past_ts, past_ts))
+        inodes[f] = f.stat().st_ino
 
     # Run 2: identical -> zero new files, zero mtime changes
     out2 = tmp_path / "r2.wav"
@@ -1569,7 +1571,8 @@ def test_a10_cache_hit_and_turn_edit_invalidation(run_podgen, tmp_path: Path) ->
     assert sorted(turns_dir.glob("*.wav")) == turn_wavs_r1
     assert sorted(prompts_dir.glob("*.pt")) == prompt_pts_r1
     for f in turn_wavs_r1 + prompt_pts_r1:
-        assert f.stat().st_mtime == pytest.approx(past_ts, abs=1.0)
+        assert f.stat().st_ino == inodes[f]  # not rewritten
+        assert f.stat().st_mtime > past_ts + 86400  # but hits refresh last-use mtime
 
     # Run 3: edit Turn 2 -> exactly 1 new turn WAV, 0 new prompt .pt
     write_script(

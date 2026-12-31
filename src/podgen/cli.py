@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import logging
@@ -1343,12 +1344,53 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+_SIZE_UNITS: dict[str, int] = {
+    "b": 1,
+    "kb": 1000,
+    "mb": 1000**2,
+    "gb": 1000**3,
+    "tb": 1000**4,
+    "kib": 1024,
+    "mib": 1024**2,
+    "gib": 1024**3,
+    "tib": 1024**4,
+}
+_SIZE_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Za-z]*)$")
+
+
+def _parse_size_bytes(value: str) -> int:
+    """Parse ``1048576``, ``500MB`` or ``1.5 GiB`` into an integer byte count."""
+    from decimal import Decimal
+
+    match = _SIZE_PATTERN.match(value.strip())
+    if match is None:
+        raise ConfigurationError(
+            f"Invalid --max-size {value!r}; use bytes or a number with a B/KB/MB/GB/TB/"
+            "KiB/MiB/GiB/TiB suffix (e.g. 500MB, 1.5GiB, 1048576)."
+        )
+    number, unit = match.groups()
+    if not unit:
+        if "." in number:
+            raise ConfigurationError(
+                f"Invalid --max-size {value!r}; a fractional size needs a unit suffix "
+                "(e.g. 1.5GiB)."
+            )
+        return int(number)
+    multiplier = _SIZE_UNITS.get(unit.lower())
+    if multiplier is None:
+        raise ConfigurationError(
+            f"Invalid --max-size {value!r}; unknown unit {unit!r} "
+            "(expected B, KB, MB, GB, TB, KiB, MiB, GiB or TiB)."
+        )
+    return int(Decimal(number) * multiplier)
+
+
 @cli.command("cache")
 @click.option(
     "--cache-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=None,
-    help="Cache directory to inspect or clear (defaults to PODGEN_CACHE_DIR / .podgen_cache).",
+    help="Cache directory to inspect, clear or prune (defaults to PODGEN_CACHE_DIR / .podgen_cache).",
 )
 @click.option(
     "--clear",
@@ -1357,32 +1399,64 @@ def _format_bytes(num_bytes: int) -> str:
     help="Remove cached turn WAVs and/or locked voice prompts.",
 )
 @click.option(
+    "--prune",
+    is_flag=True,
+    default=False,
+    help="Evict stale entries by age and/or least-recently-used entries over a size budget.",
+)
+@click.option(
+    "--max-age-days",
+    type=float,
+    default=None,
+    help="With --prune, remove entries not used for more than this many days.",
+)
+@click.option(
+    "--max-size",
+    "max_size",
+    type=str,
+    default=None,
+    help=(
+        "With --prune, evict least-recently-used entries until the selected kinds fit this size "
+        "(bytes, or e.g. 500MB, 1.5GiB; KB/MB/GB/TB are powers of 1000, KiB/MiB/GiB/TiB of 1024)."
+    ),
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="With --prune, report what would be removed without deleting anything.",
+)
+@click.option(
     "--turns-only",
     is_flag=True,
     default=False,
-    help="With --clear, remove only cached turn WAVs (keep locked voice prompts).",
+    help="With --clear or --prune, affect only cached turn WAVs (keep locked voice prompts).",
 )
 @click.option(
     "--prompts-only",
     is_flag=True,
     default=False,
-    help="With --clear, remove only cached voice prompts (keep turn WAVs).",
+    help="With --clear or --prune, affect only cached voice prompts (keep turn WAVs).",
 )
 @click.option(
     "--json",
     "as_json",
     is_flag=True,
     default=False,
-    help="Emit cache statistics or clear results as JSON.",
+    help="Emit cache statistics, clear or prune results as JSON.",
 )
 def cache_cmd(
     cache_dir: Path | None,
     clear: bool,
+    prune: bool,
+    max_age_days: float | None,
+    max_size: str | None,
+    dry_run: bool,
     turns_only: bool,
     prompts_only: bool,
     as_json: bool,
 ) -> None:
-    """Inspect or clear the PodGen two-level disk cache (.podgen_cache)."""
+    """Inspect, clear or prune the PodGen two-level disk cache (.podgen_cache)."""
     _sync_cli_log_stream()
     try:
         from podgen.cache import PodgenCache
@@ -1390,12 +1464,57 @@ def cache_cmd(
 
         if turns_only and prompts_only:
             raise ConfigurationError("Cannot combine '--turns-only' and '--prompts-only'.")
-        if (turns_only or prompts_only) and not clear:
-            raise ConfigurationError("'--turns-only' and '--prompts-only' require '--clear'.")
+        if clear and prune:
+            raise ConfigurationError("Cannot combine '--clear' and '--prune'.")
+        if (turns_only or prompts_only) and not (clear or prune):
+            raise ConfigurationError(
+                "'--turns-only' and '--prompts-only' require '--clear' or '--prune'."
+            )
+        if dry_run and not prune:
+            raise ConfigurationError("'--dry-run' requires '--prune'.")
+        if (max_age_days is not None or max_size is not None) and not prune:
+            raise ConfigurationError("'--max-age-days' and '--max-size' require '--prune'.")
+        if prune and max_age_days is None and max_size is None:
+            raise ConfigurationError("'--prune' requires '--max-age-days' and/or '--max-size'.")
+        max_bytes = _parse_size_bytes(max_size) if max_size is not None else None
 
         settings = load_settings()
         target_dir = cache_dir if cache_dir is not None else settings.cache_dir
         cache = PodgenCache(target_dir)
+
+        if prune:
+            result = cache.prune(
+                max_age_days=max_age_days,
+                max_bytes=max_bytes,
+                turns=not prompts_only,
+                prompts=not turns_only,
+                dry_run=dry_run,
+            )
+            if as_json:
+                click.echo(
+                    json.dumps(
+                        {"cache_dir": str(cache.cache_dir), **dataclasses.asdict(result)},
+                        indent=2,
+                    )
+                )
+            else:
+                summary = (
+                    f"{result.removed_turn_entries} turn(s), "
+                    f"{result.removed_prompt_entries} prompt(s), "
+                    f"{result.removed_orphan_files} orphan file(s), "
+                    f"{result.removed_tmp_files} stale temp file(s) "
+                    f"({_format_bytes(result.removed_bytes)})"
+                )
+                tail = (
+                    f"from {cache.cache_dir} (remaining: {result.remaining_turn_entries} turns, "
+                    f"{result.remaining_prompt_entries} prompts, "
+                    f"{_format_bytes(result.remaining_bytes)})."
+                )
+                if dry_run:
+                    click.echo(f"Dry run: would prune {summary} {tail} Nothing was removed.")
+                else:
+                    click.echo(f"Pruned {summary} {tail}")
+            return
 
         if clear:
             removed = cache.clear(turns=not prompts_only, prompts=not turns_only)

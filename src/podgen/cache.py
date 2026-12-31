@@ -6,12 +6,14 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
+import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import soundfile as sf
 
@@ -25,6 +27,9 @@ logger = logging.getLogger("podgen.cache")
 
 CACHE_SCHEMA_VERSION = 1
 _HASH_CHUNK_BYTES = 65536
+_TMP_PREFIX = ".tmp_"
+_STALE_TMP_SECONDS = 3600.0
+_SECONDS_PER_DAY = 86400.0
 
 
 def _normalize_prompt_ext(ext: str) -> str:
@@ -38,6 +43,13 @@ def _safe_unlink(path: Path) -> None:
     with contextlib.suppress(OSError):
         if path.exists():
             path.unlink()
+
+
+def _touch(*paths: Path) -> None:
+    """Mark cache files as used now (mtime == last use); never fail a cache hit."""
+    for path in paths:
+        with contextlib.suppress(OSError):
+            os.utime(path, None)
 
 
 def _fsync_file(path: Path) -> None:
@@ -229,6 +241,118 @@ def compute_turn_key(
     )
 
 
+@dataclass(frozen=True)
+class _ScannedFile:
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class _DirScan:
+    files: list[_ScannedFile]  # regular, non-temp files (what stats() looks at)
+    tmp_files: list[_ScannedFile]  # regular ``.tmp_*`` files
+
+
+@dataclass(frozen=True)
+class _Group:
+    key: str
+    data: list[_ScannedFile]
+    sidecar: list[_ScannedFile]
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    recency: float
+    key: str
+    kind: Literal["turns", "prompts"]
+    files: tuple[_ScannedFile, ...]
+
+
+def _scan_dir(directory: Path) -> _DirScan:
+    files: list[_ScannedFile] = []
+    tmp_files: list[_ScannedFile] = []
+    if not directory.is_dir():
+        return _DirScan(files, tmp_files)
+    try:
+        entries = sorted(directory.iterdir(), key=lambda e: e.name)
+    except OSError as exc:
+        logger.warning("Failed to list cache directory '%s': %s", directory, exc)
+        return _DirScan(files, tmp_files)
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        scanned = _ScannedFile(entry, st.st_size, st.st_mtime)
+        (tmp_files if entry.name.startswith(_TMP_PREFIX) else files).append(scanned)
+    return _DirScan(files, tmp_files)
+
+
+def _build_groups(
+    data: dict[str, list[_ScannedFile]], sidecar: dict[str, list[_ScannedFile]]
+) -> list[_Group]:
+    return [
+        _Group(key, data.get(key, []), sidecar.get(key, []))
+        for key in sorted(data.keys() | sidecar.keys())
+    ]
+
+
+def _group_turn_files(files: list[_ScannedFile]) -> list[_Group]:
+    """Pair ``<key>.wav`` with ``<key>.json``; other files are not cache entries."""
+    data: dict[str, list[_ScannedFile]] = {}
+    sidecar: dict[str, list[_ScannedFile]] = {}
+    for f in files:
+        suffix = f.path.suffix
+        if suffix == ".wav":
+            data.setdefault(f.path.stem, []).append(f)
+        elif suffix == ".json":
+            sidecar.setdefault(f.path.stem, []).append(f)
+    return _build_groups(data, sidecar)
+
+
+def _group_prompt_files(files: list[_ScannedFile]) -> list[_Group]:
+    """Pair prompt data files with their sidecars using the same rule as ``stats()``.
+
+    ``<key>.meta.json`` is always a sidecar; ``<key>.json`` is a sidecar unless a
+    ``<key>.meta.json`` exists, in which case it is the data file of a ``.json`` prompt.
+    Any other ``<key>.<ext>`` is a data file. Files without an extension are ignored.
+    """
+    names = {f.path.name for f in files}
+    data: dict[str, list[_ScannedFile]] = {}
+    sidecar: dict[str, list[_ScannedFile]] = {}
+    for f in files:
+        name = f.path.name
+        if name.endswith(".meta.json"):
+            key = name[: -len(".meta.json")]
+            if key:
+                sidecar.setdefault(key, []).append(f)
+        elif f.path.suffix == ".json":
+            key = f.path.stem
+            if f"{key}.meta.json" in names:
+                data.setdefault(key, []).append(f)
+            else:
+                sidecar.setdefault(key, []).append(f)
+        elif f.path.suffix:
+            data.setdefault(f.path.stem, []).append(f)
+    return _build_groups(data, sidecar)
+
+
+def _count_prompt_entries(names: set[str]) -> int:
+    """Count prompt entries exactly like ``PodgenCache.stats()`` does."""
+    count = 0
+    for name in names:
+        path = Path(name)
+        is_sidecar = name.endswith(".meta.json") or (
+            path.suffix == ".json" and f"{path.stem}.meta.json" not in names
+        )
+        if not is_sidecar:
+            count += 1
+    return count
+
+
 class PodgenCache:
     """Two-level atomic disk cache storing synthesized turn WAVs and locked voice prompts."""
 
@@ -255,7 +379,12 @@ class PodgenCache:
         )
 
     def get_turn(self, turn_key: str) -> AudioBuffer | None:
-        """Load a cached turn WAV if both WAV and metadata are intact; purge on corruption."""
+        """Load a cached turn WAV if both WAV and metadata are intact; purge on corruption.
+
+        A validated hit refreshes the mtime of both pair files (mtime == last use) so that
+        :meth:`prune` evicts by last use. Entries saved before touch-on-hit existed carry
+        save-time mtimes until their next hit.
+        """
         wav_path, meta_path = self.turn_paths(turn_key)
         wav_exists = wav_path.exists()
         meta_exists = meta_path.exists()
@@ -275,6 +404,7 @@ class PodgenCache:
             buf = load_audio(wav_path)
             if buf.num_frames <= 0:
                 raise CacheError("Cached turn WAV has zero frames.")
+            _touch(wav_path, meta_path)
             return buf
         except (
             OSError,
@@ -344,7 +474,11 @@ class PodgenCache:
         return wav_path
 
     def get_prompt_path(self, prompt_key: str, *, ext: str = ".pt") -> Path | None:
-        """Return validated cached prompt path, or purge and return ``None`` on corruption."""
+        """Return validated cached prompt path, or purge and return ``None`` on corruption.
+
+        A validated hit refreshes the mtime of both pair files (mtime == last use); see
+        :meth:`get_turn`.
+        """
         if not prompt_key or prompt_key == "unlocked":
             return None
 
@@ -383,6 +517,7 @@ class PodgenCache:
                 if isinstance(pt_data, dict) and "podgen_fake_voice_profile" in pt_data:
                     raise CacheError("Fake voice profile JSON cached under non-fake provider.")
 
+            _touch(pt_path, meta_path)
             return pt_path
         except (
             OSError,
@@ -511,6 +646,145 @@ class PodgenCache:
                         logger.warning("Failed to remove cache file '%s': %s", entry, exc)
         return removed
 
+    def prune(
+        self,
+        *,
+        max_age_days: float | None = None,
+        max_bytes: int | None = None,
+        turns: bool = True,
+        prompts: bool = True,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> CachePruneResult:
+        """Remove stale cache entries by age and/or evict least-recently-used entries by size.
+
+        At least one of ``max_age_days`` / ``max_bytes`` is required. Recency is the newest
+        file mtime in an entry's pair (kept fresh by touch-on-hit, so it means *last use*;
+        entries saved before touch-on-hit carry save-time mtimes until their next hit).
+        An entry's size is the sum of both pair files.
+
+        Within the selected kinds (``turns`` / ``prompts``), in order:
+
+        1. Stale ``.tmp_*`` files (mtime older than one hour) are removed; fresher temp files
+           may belong to an active writer and are never touched. Temp files never count toward
+           entry counts or the size budget.
+        2. Orphans (a data file without its sidecar or vice versa) are removed regardless of
+           the budgets. Files that are neither data nor sidecar shaped are left alone.
+        3. Entries with recency older than ``now - max_age_days * 86400`` are removed.
+        4. If the entries still present in the *selected* kinds exceed ``max_bytes``, whole
+           entries are evicted oldest-recency-first (ties broken by key) until the total is at
+           or under the budget; eviction stops as soon as the budget is met.
+
+        The size budget applies to the selected kinds only: with ``turns=True, prompts=False``
+        prompt bytes neither count toward the budget nor get evicted (``remaining_bytes`` in
+        the result still reports the whole cache, like :meth:`stats`). Unrecognized files do
+        not count toward the budget.
+
+        ``dry_run=True`` computes the identical result without deleting anything. A failed
+        unlink is logged and never raised: only files actually removed are counted, and an
+        entry counts as removed only if both of its files are gone. ``removed_bytes`` includes
+        orphan and stale temp files. ``now`` (epoch seconds) defaults to :func:`time.time`.
+        A missing cache directory prunes to an all-zero result and is not created.
+        """
+        if max_age_days is None and max_bytes is None:
+            raise CacheError("prune requires at least one of 'max_age_days' or 'max_bytes'.")
+        if max_age_days is not None and (
+            isinstance(max_age_days, bool)
+            or not isinstance(max_age_days, (int, float))
+            or not math.isfinite(max_age_days)
+            or max_age_days <= 0
+        ):
+            raise CacheError("'max_age_days' must be a finite number greater than 0.")
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+        ):
+            raise CacheError("'max_bytes' must be an integer >= 0.")
+        if not turns and not prompts:
+            raise CacheError("prune requires at least one of 'turns' or 'prompts' to be selected.")
+
+        now_s = time.time() if now is None else float(now)
+        tmp_cutoff = now_s - _STALE_TMP_SECONDS
+        age_cutoff = None if max_age_days is None else now_s - max_age_days * _SECONDS_PER_DAY
+
+        turn_scan = _scan_dir(self.turns_dir)
+        prompt_scan = _scan_dir(self.prompts_dir)
+        all_files = [*turn_scan.files, *prompt_scan.files]
+
+        gone: set[Path] = set()
+        removed_bytes = 0
+
+        def remove(files: Iterable[_ScannedFile]) -> int:
+            """Delete ``files``; return how many are now gone (removed or already missing)."""
+            nonlocal removed_bytes
+            count = 0
+            for f in files:
+                if not dry_run:
+                    try:
+                        f.path.unlink()
+                    except FileNotFoundError:
+                        gone.add(f.path)  # vanished concurrently: gone, but not removed by us
+                        count += 1
+                        continue
+                    except OSError as exc:
+                        logger.warning("Failed to remove cache file '%s': %s", f.path, exc)
+                        continue
+                gone.add(f.path)
+                removed_bytes += f.size
+                count += 1
+            return count
+
+        selected: list[tuple[Literal["turns", "prompts"], _DirScan, list[_Group]]] = []
+        if turns:
+            selected.append(("turns", turn_scan, _group_turn_files(turn_scan.files)))
+        if prompts:
+            selected.append(("prompts", prompt_scan, _group_prompt_files(prompt_scan.files)))
+
+        removed_entries = {"turns": 0, "prompts": 0}
+        removed_orphan_files = 0
+        removed_tmp_files = 0
+        entry_files: list[_ScannedFile] = []
+        candidates: list[_Candidate] = []
+        for kind, scan, groups in selected:
+            for tmp_file in scan.tmp_files:
+                if tmp_file.mtime < tmp_cutoff:
+                    removed_tmp_files += remove([tmp_file])
+            for group in groups:
+                files = (*group.data, *group.sidecar)
+                if not (group.data and group.sidecar):
+                    removed_orphan_files += remove(files)
+                    continue
+                entry_files.extend(files)
+                recency = max(f.mtime for f in files)
+                if age_cutoff is not None and recency < age_cutoff:
+                    if remove(files) == len(files):
+                        removed_entries[kind] += 1
+                    continue
+                candidates.append(_Candidate(recency, group.key, kind, files))
+
+        if max_bytes is not None:
+            live_bytes = sum(f.size for f in entry_files if f.path not in gone)
+            for cand in sorted(candidates, key=lambda c: (c.recency, c.key, c.kind)):
+                if live_bytes <= max_bytes:
+                    break
+                n_gone = remove(cand.files)
+                live_bytes -= sum(f.size for f in cand.files if f.path in gone)
+                if n_gone == len(cand.files):
+                    removed_entries[cand.kind] += 1
+
+        remaining_turn_names = {f.path.name for f in turn_scan.files if f.path not in gone}
+        remaining_prompt_names = {f.path.name for f in prompt_scan.files if f.path not in gone}
+        return CachePruneResult(
+            dry_run=dry_run,
+            removed_turn_entries=removed_entries["turns"],
+            removed_prompt_entries=removed_entries["prompts"],
+            removed_orphan_files=removed_orphan_files,
+            removed_tmp_files=removed_tmp_files,
+            removed_bytes=removed_bytes,
+            remaining_turn_entries=sum(1 for n in remaining_turn_names if n.endswith(".wav")),
+            remaining_prompt_entries=_count_prompt_entries(remaining_prompt_names),
+            remaining_bytes=sum(f.size for f in all_files if f.path not in gone),
+        )
+
 
 @dataclass(frozen=True)
 class CacheStats:
@@ -522,8 +796,28 @@ class CacheStats:
     total_bytes: int
 
 
+@dataclass(frozen=True)
+class CachePruneResult:
+    """Outcome of :meth:`PodgenCache.prune` (identical numbers for dry runs).
+
+    ``removed_bytes`` covers every file removed (entries, orphans and stale temp files);
+    ``remaining_*`` mirror :meth:`PodgenCache.stats` over the whole cache.
+    """
+
+    dry_run: bool
+    removed_turn_entries: int
+    removed_prompt_entries: int
+    removed_orphan_files: int
+    removed_tmp_files: int
+    removed_bytes: int
+    remaining_turn_entries: int
+    remaining_prompt_entries: int
+    remaining_bytes: int
+
+
 __all__ = [
     "CACHE_SCHEMA_VERSION",
+    "CachePruneResult",
     "CacheStats",
     "PodgenCache",
     "compute_prompt_key",
