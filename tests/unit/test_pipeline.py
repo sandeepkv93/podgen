@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import re
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +16,14 @@ import soundfile as sf
 import podgen
 from podgen import (
     AudioExportError,
+    ConfigurationError,
     FakeTTSProvider,
     PipelineConfig,
     PipelineResult,
     PodcastPipeline,
+    PodgenSettings,
     ProgressEvent,
+    ProviderCapabilities,
     ProviderRegistry,
     SynthesisRequest,
     SynthesizedAudio,
@@ -2170,3 +2177,609 @@ def test_qc_guard_uses_lexicon_transformed_text_while_preserving_transcripts(
     assert long_phrase in vtt_text
     assert expansion not in vtt_text
     assert "brief ok line" not in vtt_text
+
+
+# ---------------------------------------------------------------------------
+# Parallel turn synthesis (--jobs / PipelineConfig.jobs)
+# ---------------------------------------------------------------------------
+
+_TURN_NO_RE = re.compile(r"Concurrency line (\d+)")
+_SYNC_TIMEOUT_S = 30.0
+
+
+def _await(event: threading.Event, what: str) -> None:
+    """Block on an event; the timeout only guards against deadlocks (never asserted on)."""
+    if not event.wait(_SYNC_TIMEOUT_S):
+        raise RuntimeError(f"test deadlock guard: timed out waiting for {what}")
+
+
+def _make_concurrency_script(
+    tmp_path: Path, num_turns: int, *, edits: dict[int, str] | None = None, name: str = "conc.txt"
+) -> Path:
+    edits = edits or {}
+    lines = [
+        f"{'Alex' if i % 2 == 0 else 'Ben'}: Concurrency line {i} of the synthetic script{edits.get(i, '')}."
+        for i in range(num_turns)
+    ]
+    script = tmp_path / name
+    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return script
+
+
+class _ConcurrencyProbeDouble:
+    """Instrumented provider: tracks in-flight synthesize() calls and runs a per-turn hook.
+
+    Each turn's audio length is ``24000 + 2400 * turn_no`` samples so output ordering is observable.
+    """
+
+    def __init__(
+        self,
+        *,
+        concurrent: bool = True,
+        hook: Callable[[int], None] | None = None,
+        **_: Any,
+    ) -> None:
+        self._concurrent = concurrent
+        self._hook = hook
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.attempted: list[int] = []
+        self.closed = False
+        self.in_flight_at_close: int | None = None
+
+    @property
+    def name(self) -> str:
+        return "probe_double"
+
+    @property
+    def supports_native_speed(self) -> bool:
+        return True
+
+    @property
+    def sample_rate(self) -> int:
+        return 24000
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return True
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(supports_concurrent_synthesis=self._concurrent)
+
+    def prepare_voice(
+        self,
+        speaker: str,
+        profile: VoiceProfile,
+        *,
+        anchor_text: str | None = None,
+        anchor_language: str | None = None,
+        anchor_seed: int | None = None,
+        cached_prompt_path: Path | None = None,
+        cached_anchor_audio: tuple[np.ndarray[Any, np.dtype[np.float32]], int] | None = None,
+    ) -> VoiceHandle:
+        _ = (anchor_text, anchor_language, anchor_seed, cached_prompt_path, cached_anchor_audio)
+        return VoiceHandle(
+            speaker=speaker,
+            provider_name=self.name,
+            prompt_key=f"probe:{speaker}",
+            mode=profile.mode,
+            payload={"speaker": speaker},
+        )
+
+    def synthesize(
+        self,
+        request: SynthesisRequest,
+        voice_handle: VoiceHandle | None = None,
+    ) -> SynthesizedAudio:
+        _ = voice_handle
+        match = _TURN_NO_RE.search(request.text)
+        assert match is not None, request.text
+        turn_no = int(match.group(1))
+        with self._lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            self.attempted.append(turn_no)
+        try:
+            if self._hook is not None:
+                self._hook(turn_no)
+            n = 24000 + 2400 * turn_no
+            t = np.arange(n, dtype=np.float64) / 24000.0
+            samples = (0.15 * np.sin(2.0 * np.pi * 180.0 * t)).astype(np.float32)
+            return SynthesizedAudio(samples=samples, sample_rate=24000)
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+
+    def save_voice_handle(self, handle: VoiceHandle, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{handle.speaker}\n", encoding="utf-8")
+
+    def list_presets(self) -> dict[str, VoicePreset]:
+        return {}
+
+    def close(self) -> None:
+        with self._lock:
+            self.in_flight_at_close = self.in_flight
+        self.closed = True
+
+
+def _register_probe_provider(
+    hook: Callable[[int], None],
+) -> tuple[ProviderRegistry, list[_ConcurrencyProbeDouble]]:
+    """Registry whose 'probe' provider is pipeline-owned (created, then closed, by the pipeline)."""
+    created: list[_ConcurrencyProbeDouble] = []
+
+    class _RegisteredProbe(_ConcurrencyProbeDouble):
+        def __init__(self, **_: Any) -> None:
+            super().__init__(hook=hook)
+            created.append(self)
+
+    registry = ProviderRegistry(load_entry_points=False)
+    registry.register("probe", _RegisteredProbe)
+    return registry, created
+
+
+def _first_n_barrier_hook(parties: int) -> Callable[[int], None]:
+    """Hook where the first ``parties`` synthesize() calls rendezvous on a Barrier."""
+    barrier = threading.Barrier(parties, timeout=_SYNC_TIMEOUT_S)
+    lock = threading.Lock()
+    seen = 0
+
+    def hook(_turn_no: int) -> None:
+        nonlocal seen
+        with lock:
+            seen += 1
+            participate = seen <= parties
+        if participate:
+            barrier.wait()
+
+    return hook
+
+
+def _assert_turn_order_and_durations(res: PipelineResult, num_turns: int) -> None:
+    assert [t.turn_index for t in res.turns] == list(range(num_turns))
+    assert [t.text for t in res.turns] == [
+        f"Concurrency line {i} of the synthetic script." for i in range(num_turns)
+    ]
+    starts = [t.start_s for t in res.turns]
+    assert starts == sorted(starts)
+    for t in res.turns:
+        assert t.end_s - t.start_s == pytest.approx(1.0 + 0.1 * t.turn_index, abs=0.01)
+
+
+def _synth_progress(events: list[ProgressEvent]) -> list[ProgressEvent]:
+    return [ev for ev in events if ev.stage == "synthesize"]
+
+
+def test_jobs_parallel_reaches_concurrency_bounded_by_jobs_and_all_turns_succeed(
+    tmp_path: Path,
+) -> None:
+    script = _make_concurrency_script(tmp_path, 8)
+    provider = _ConcurrencyProbeDouble(hook=_first_n_barrier_hook(4))
+    events: list[ProgressEvent] = []
+    res = PodcastPipeline(provider, progress_callback=events.append).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=4),
+    )
+    # The 4-party barrier can only be released if 4 turns are genuinely in flight at once.
+    assert provider.max_in_flight == 4
+    assert sorted(provider.attempted) == list(range(8))
+    assert res.cache_misses == 8
+    assert res.cache_hits == 0
+    assert res.errors == ()
+    _assert_turn_order_and_durations(res, 8)
+
+    synth = _synth_progress(events)
+    assert [ev.current for ev in synth] == list(range(1, 9))
+    assert {ev.total for ev in synth} == {8}
+
+
+@pytest.mark.parametrize("jobs", [None, 1])
+def test_jobs_default_and_one_stay_sequential(tmp_path: Path, jobs: int | None) -> None:
+    script = _make_concurrency_script(tmp_path, 6)
+    provider = _ConcurrencyProbeDouble()
+    res = PodcastPipeline(provider).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=jobs),
+    )
+    assert provider.max_in_flight == 1
+    assert provider.attempted == list(range(6))
+    _assert_turn_order_and_durations(res, 6)
+
+
+def test_jobs_fall_back_to_sequential_with_warning_when_provider_not_concurrent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    script = _make_concurrency_script(tmp_path, 6)
+    provider = _ConcurrencyProbeDouble(concurrent=False)
+    with caplog.at_level(logging.WARNING, logger="podgen.pipeline"):
+        res = PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=4),
+        )
+    assert provider.max_in_flight == 1
+    assert provider.attempted == list(range(6))
+    _assert_turn_order_and_durations(res, 6)
+    fallback_warnings = [
+        r.getMessage() for r in caplog.records if "does not support concurrent" in r.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
+    assert "probe_double" in fallback_warnings[0]
+
+
+def test_jobs_one_emits_no_fallback_warning_for_non_concurrent_provider(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    script = _make_concurrency_script(tmp_path, 3)
+    with caplog.at_level(logging.WARNING, logger="podgen.pipeline"):
+        PodcastPipeline(_ConcurrencyProbeDouble(concurrent=False)).run(
+            script, PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True)
+        )
+    assert not [r for r in caplog.records if "concurrent" in r.getMessage()]
+
+
+def test_jobs_out_of_order_completion_preserves_turn_order(tmp_path: Path) -> None:
+    num_turns = 4
+    script = _make_concurrency_script(tmp_path, num_turns)
+    done = [threading.Event() for _ in range(num_turns)]
+    started = [threading.Event() for _ in range(num_turns)]
+
+    def hook(turn_no: int) -> None:
+        # All four turns are in flight together; turn N only finishes after turn N+1 did.
+        started[turn_no].set()
+        for ev in started:
+            _await(ev, "all turns to start")
+        if turn_no + 1 < num_turns:
+            _await(done[turn_no + 1], f"turn {turn_no + 1} to complete")
+
+    provider = _ConcurrencyProbeDouble(hook=hook)
+    # Wrap synthesize so `done[n]` is set only once the turn has fully returned its audio.
+    orig_synth = provider.synthesize
+
+    def synth_and_mark(
+        request: SynthesisRequest, voice_handle: VoiceHandle | None = None
+    ) -> SynthesizedAudio:
+        out = orig_synth(request, voice_handle)
+        match = _TURN_NO_RE.search(request.text)
+        assert match is not None
+        done[int(match.group(1))].set()
+        return out
+
+    provider.synthesize = synth_and_mark  # type: ignore[method-assign]
+
+    events: list[ProgressEvent] = []
+    res = PodcastPipeline(provider, progress_callback=events.append).run(
+        script,
+        PipelineConfig(
+            output_path=tmp_path / "out.wav",
+            no_cache=True,
+            jobs=4,
+            transcript_formats=("json",),
+        ),
+    )
+    assert provider.max_in_flight == num_turns
+    _assert_turn_order_and_durations(res, num_turns)
+
+    import json as json_mod
+
+    payload = json_mod.loads(res.transcript_files["json"].read_text(encoding="utf-8"))
+    segments = payload["segments"]
+    assert [seg["speaker"] for seg in segments] == [t.speaker for t in res.turns]
+    assert [seg["startTime"] for seg in segments] == pytest.approx(
+        [t.start_s for t in res.turns], abs=0.002
+    )
+
+    synth = _synth_progress(events)
+    assert [ev.current for ev in synth] == list(range(1, num_turns + 1))
+    assert {ev.total for ev in synth} == {num_turns}
+
+
+def test_jobs_parallel_output_matches_sequential_with_fake_provider(tmp_path: Path) -> None:
+    script = _make_7_turn_script(tmp_path)
+    results: dict[int, PipelineResult] = {}
+    providers: dict[int, FakeTTSProvider] = {}
+    for jobs in (1, 4):
+        providers[jobs] = FakeTTSProvider()
+        results[jobs] = PodcastPipeline(providers[jobs]).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / f"jobs{jobs}.wav",
+                cache_dir=tmp_path / f"cache{jobs}",
+                seed=7,
+                jobs=jobs,
+            ),
+        )
+    seq, par = results[1], results[4]
+    assert par.turns == seq.turns
+    assert par.chapters == seq.chapters
+    assert (par.cache_hits, par.cache_misses) == (seq.cache_hits, seq.cache_misses) == (0, 7)
+    assert par.duration_s == seq.duration_s
+    np.testing.assert_array_equal(
+        load_audio(par.output_path).samples, load_audio(seq.output_path).samples
+    )
+    # Anchor-reuse turns still never call synthesize(): 2 anchors in prepare_voice, 5 direct.
+    assert len(providers[4].prepare_voice_calls) == 2
+    assert len(providers[4].synthesize_calls) == len(providers[1].synthesize_calls) == 5
+
+
+def test_jobs_on_error_fail_stops_starting_new_turns_and_raises(tmp_path: Path) -> None:
+    script = _make_concurrency_script(tmp_path, 6)
+    turn1_started = threading.Event()
+    abort_logged = threading.Event()
+
+    class _AbortWatcher(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage().startswith("[ERROR] Turn 0 "):
+                abort_logged.set()
+
+    def hook(turn_no: int) -> None:
+        if turn_no == 0:
+            _await(turn1_started, "turn 1 to be in flight")
+            raise TTSSynthesisError("turn 0 failed")
+        if turn_no == 1:
+            turn1_started.set()
+            # Keep turn 1 in flight until the failure of turn 0 has been recorded.
+            _await(abort_logged, "turn 0 failure to be observed")
+
+    registry, created = _register_probe_provider(hook)
+    watcher = _AbortWatcher()
+    pipeline_logger = logging.getLogger("podgen.pipeline")
+    pipeline_logger.addHandler(watcher)
+    try:
+        out = tmp_path / "fail.wav"
+        with pytest.raises(TTSSynthesisError, match="turn 0 failed"):
+            PodcastPipeline(registry=registry).run(
+                script,
+                PipelineConfig(
+                    output_path=out, provider="probe", no_cache=True, on_error="fail", jobs=2
+                ),
+            )
+    finally:
+        pipeline_logger.removeHandler(watcher)
+
+    assert not out.exists()
+    (provider,) = created
+    # Turn 1 was in flight when turn 0 failed and was allowed to finish; nothing else started.
+    assert sorted(provider.attempted) == [0, 1]
+    assert provider.max_in_flight == 2
+    # The provider is closed only after every in-flight turn finished.
+    assert provider.closed is True
+    assert provider.in_flight_at_close == 0
+
+
+def test_jobs_on_error_fail_raises_lowest_turn_index_and_maps_runtime_error(
+    tmp_path: Path,
+) -> None:
+    script = _make_concurrency_script(tmp_path, 2)
+    turn0_started = threading.Event()
+    turn1_failed = threading.Event()
+
+    def hook(turn_no: int) -> None:
+        if turn_no == 0:
+            turn0_started.set()
+            _await(turn1_failed, "turn 1 to fail first")
+            raise RuntimeError("boom from turn 0")
+        _await(turn0_started, "turn 0 to start")
+        turn1_failed.set()
+        raise TTSSynthesisError("boom from turn 1")
+
+    provider = _ConcurrencyProbeDouble(hook=hook)
+    with pytest.raises(TTSSynthesisError, match="boom from turn 0") as excinfo:
+        PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "out.wav", no_cache=True, on_error="fail", jobs=2
+            ),
+        )
+    # RuntimeError is wrapped exactly like the sequential path; turn 1 failed first in time.
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+def test_jobs_on_error_fail_cached_turns_never_call_provider_and_failed_turn_cached_nothing(
+    tmp_path: Path,
+) -> None:
+    script = _make_concurrency_script(tmp_path, 4)
+    cache_dir = tmp_path / ".podgen_cache"
+
+    def hook(turn_no: int) -> None:
+        if turn_no == 3:
+            raise TTSSynthesisError("turn 3 failed")
+
+    provider = _ConcurrencyProbeDouble(hook=hook)
+    with pytest.raises(TTSSynthesisError, match="turn 3 failed"):
+        PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "out.wav",
+                cache_dir=cache_dir,
+                on_error="fail",
+                jobs=4,
+            ),
+        )
+    # Turns that finished before/while the failure was observed may be cached; turn 3 never is.
+    cached = len(list((cache_dir / "turns").glob("*.wav")))
+    assert 0 <= cached <= 3
+    assert sorted(provider.attempted)[-1] == 3
+
+
+@pytest.mark.parametrize("policy", ["skip", "silence"])
+def test_jobs_skip_and_silence_match_sequential_outcomes(tmp_path: Path, policy: str) -> None:
+    num_turns = 7
+    failing = {1, 3, 5}
+    script = _make_concurrency_script(tmp_path, num_turns)
+
+    def make_hook(parallel: bool) -> Callable[[int], None]:
+        turn5_failed = threading.Event()  # fresh per run so the parallel run really waits
+
+        def hook(turn_no: int) -> None:
+            if turn_no == 5:
+                turn5_failed.set()
+                raise TTSSynthesisError("turn 5 failed")
+            if turn_no == 1 and parallel:
+                # Force turn 1's failure to be observed after turn 5's (completion out of order).
+                _await(turn5_failed, "turn 5 to fail")
+            if turn_no in failing:
+                raise RuntimeError(f"turn {turn_no} failed")
+
+        return hook
+
+    results: dict[int, PipelineResult] = {}
+    for jobs in (1, 4):
+        provider = _ConcurrencyProbeDouble(hook=make_hook(parallel=jobs > 1))
+        results[jobs] = PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / f"{policy}_{jobs}.wav",
+                cache_dir=tmp_path / f"cache_{policy}_{jobs}",
+                on_error=policy,  # type: ignore[arg-type]
+                jobs=jobs,
+            ),
+        )
+        if jobs > 1:
+            assert provider.max_in_flight > 1
+
+    seq, par = results[1], results[4]
+    assert [e.turn_index for e in seq.errors] == [1, 3, 5]
+    assert par.errors == seq.errors
+    assert par.turns == seq.turns
+    assert par.duration_s == seq.duration_s
+    assert (par.cache_hits, par.cache_misses) == (seq.cache_hits, seq.cache_misses)
+    # Error-fallback placeholders are not reported as timed dialogue turns (same as sequential).
+    assert [t.turn_index for t in par.turns] == [0, 2, 4, 6]
+    # Failed turns (and silence placeholders) are never cached.
+    for jobs in (1, 4):
+        cache_turns = tmp_path / f"cache_{policy}_{jobs}" / "turns"
+        assert len(list(cache_turns.glob("*.wav"))) == 4
+
+
+@pytest.mark.parametrize("policy", ["skip", "silence"])
+def test_jobs_all_turns_failing_under_skip_or_silence_raises(tmp_path: Path, policy: str) -> None:
+    script = _make_concurrency_script(tmp_path, 3)
+
+    def hook(_turn_no: int) -> None:
+        raise TTSSynthesisError("always fails")
+
+    with pytest.raises(TTSSynthesisError, match="All 3 dialogue turns failed"):
+        PodcastPipeline(_ConcurrencyProbeDouble(hook=hook)).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "out.wav",
+                no_cache=True,
+                on_error=policy,  # type: ignore[arg-type]
+                jobs=3,
+            ),
+        )
+
+
+def test_jobs_cache_hits_do_not_call_provider_and_workers_bounded_by_misses(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / ".podgen_cache"
+    script = _make_concurrency_script(tmp_path, 7)
+
+    first = _ConcurrencyProbeDouble(hook=_first_n_barrier_hook(4))
+    r1 = PodcastPipeline(first).run(
+        script, PipelineConfig(output_path=tmp_path / "r1.wav", cache_dir=cache_dir, jobs=4)
+    )
+    assert (r1.cache_hits, r1.cache_misses) == (0, 7)
+    assert first.max_in_flight == 4
+
+    # Second identical run: every turn is a cache hit and the provider is never asked to synthesize.
+    second = _ConcurrencyProbeDouble()
+    events: list[ProgressEvent] = []
+    r2 = PodcastPipeline(second, progress_callback=events.append).run(
+        script,
+        PipelineConfig(output_path=tmp_path / "r2.wav", cache_dir=cache_dir, jobs=4),
+    )
+    assert (r2.cache_hits, r2.cache_misses) == (7, 0)
+    assert second.attempted == []
+    assert r2.turns == r1.turns
+
+    # Edit two turns: only 2 misses remain, so at most min(jobs=8, 2) workers; hits skip the provider.
+    edited = _make_concurrency_script(
+        tmp_path, 7, edits={3: " again", 5: " again"}, name="conc_edit.txt"
+    )
+    third = _ConcurrencyProbeDouble(hook=_first_n_barrier_hook(2))
+    events3: list[ProgressEvent] = []
+    r3 = PodcastPipeline(third, progress_callback=events3.append).run(
+        edited,
+        PipelineConfig(output_path=tmp_path / "r3.wav", cache_dir=cache_dir, jobs=8),
+    )
+    assert (r3.cache_hits, r3.cache_misses) == (5, 2)
+    assert sorted(third.attempted) == [3, 5]
+    assert third.max_in_flight == 2
+    synth3 = _synth_progress(events3)
+    assert [ev.current for ev in synth3] == list(range(1, 8))
+    assert {ev.total for ev in synth3} == {7}
+    assert [t.turn_index for t in r3.turns] == list(range(7))
+
+
+def test_jobs_unexpected_exception_propagates_even_under_skip_and_waits_for_workers(
+    tmp_path: Path,
+) -> None:
+    script = _make_concurrency_script(tmp_path, 4)
+
+    def hook(turn_no: int) -> None:
+        if turn_no == 0:
+            raise ValueError("unexpected programming error")
+
+    registry, created = _register_probe_provider(hook)
+    with pytest.raises(ValueError, match="unexpected programming error"):
+        PodcastPipeline(registry=registry).run(
+            script,
+            PipelineConfig(
+                output_path=tmp_path / "out.wav",
+                provider="probe",
+                no_cache=True,
+                on_error="skip",
+                jobs=2,
+            ),
+        )
+    (provider,) = created
+    assert provider.closed is True
+    assert provider.in_flight_at_close == 0
+
+
+@pytest.mark.parametrize("bad_jobs", [0, -1, 33, True, False, 2.0, "4"])
+def test_pipeline_config_rejects_invalid_jobs(tmp_path: Path, bad_jobs: object) -> None:
+    script = _make_concurrency_script(tmp_path, 2)
+    provider = _ConcurrencyProbeDouble()
+    with pytest.raises(ConfigurationError, match="jobs"):
+        PodcastPipeline(provider).run(
+            script,
+            PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=bad_jobs),  # type: ignore[arg-type]
+        )
+    assert provider.attempted == []
+    with pytest.raises(ConfigurationError, match="jobs"):
+        PodcastPipeline(provider).plan(
+            script,
+            PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=bad_jobs),  # type: ignore[arg-type]
+        )
+
+
+def test_jobs_env_setting_honored_and_pipeline_config_overrides_it(tmp_path: Path) -> None:
+    script = _make_concurrency_script(tmp_path, 4)
+
+    env_provider = _ConcurrencyProbeDouble(hook=_first_n_barrier_hook(2))
+    PodcastPipeline(env_provider, settings=PodgenSettings(jobs=2)).run(
+        script, PipelineConfig(output_path=tmp_path / "env.wav", no_cache=True)
+    )
+    assert env_provider.max_in_flight == 2
+
+    override_provider = _ConcurrencyProbeDouble()
+    PodcastPipeline(override_provider, settings=PodgenSettings(jobs=4)).run(
+        script, PipelineConfig(output_path=tmp_path / "ovr.wav", no_cache=True, jobs=1)
+    )
+    assert override_provider.max_in_flight == 1
+
+
+def test_dry_run_plan_accepts_jobs_and_never_synthesizes(tmp_path: Path) -> None:
+    script = _make_concurrency_script(tmp_path, 4)
+    provider = _ConcurrencyProbeDouble()
+    plan = PodcastPipeline(provider).plan(
+        script, PipelineConfig(output_path=tmp_path / "out.wav", no_cache=True, jobs=4)
+    )
+    assert provider.attempted == []
+    assert plan.selected_turns == 4
+    assert "jobs" not in plan.to_dict()

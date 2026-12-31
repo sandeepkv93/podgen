@@ -456,6 +456,15 @@ def cli() -> None:
     help="OmniVoice diffusion steps (1..256).",
 )
 @click.option(
+    "--jobs",
+    type=click.IntRange(1, 32),
+    default=None,
+    help=(
+        "Parallel turn-synthesis workers (1..32; default 1 or PODGEN_JOBS). "
+        "Ignored with a warning for providers without concurrent synthesis."
+    ),
+)
+@click.option(
     "--guidance-scale",
     type=click.FloatRange(0.0, 20.0),
     default=None,

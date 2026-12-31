@@ -190,6 +190,7 @@ class PodgenSettings:
     target_lufs: float | None = None
     num_step: int = 32
     cache_dir: Path = Path(".podgen_cache")
+    jobs: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or not self.provider.strip():
@@ -236,6 +237,9 @@ class PodgenSettings:
 
         step_val = _validate_int_range(self.num_step, name="PODGEN_NUM_STEP", low=1, high=256)
         object.__setattr__(self, "num_step", step_val)
+
+        jobs_val = _validate_int_range(self.jobs, name="PODGEN_JOBS", low=1, high=32)
+        object.__setattr__(self, "jobs", jobs_val)
 
         if isinstance(self.cache_dir, str):
             if not self.cache_dir.strip():
@@ -307,6 +311,13 @@ class PodgenSettings:
             else 32
         )
 
+        jobs_raw = _read_nonempty_env(env, "PODGEN_JOBS")
+        jobs = (
+            _parse_env_int(jobs_raw, env_var="PODGEN_JOBS", low=1, high=32)
+            if jobs_raw is not None
+            else 1
+        )
+
         cache_raw = _read_nonempty_env(env, "PODGEN_CACHE_DIR")
         cache_dir = Path(cache_raw) if cache_raw is not None else Path(".podgen_cache")
 
@@ -321,6 +332,7 @@ class PodgenSettings:
             target_lufs=target_lufs,
             num_step=num_step,
             cache_dir=cache_dir,
+            jobs=jobs,
         )
 
 
@@ -826,6 +838,7 @@ class ResolvedConfig:
     bg_music_db: float
     target_lufs: float | None
     num_step: int
+    jobs: int
     guidance_scale: float
     seed: int | None
     normalize_text: bool
@@ -1011,6 +1024,13 @@ def resolve_config(
         else env_settings.num_step
     )
 
+    raw_jobs = _pick_cli(cli_overrides, "jobs")
+    jobs = (
+        _validate_int_range(raw_jobs, name="jobs", low=1, high=32)
+        if raw_jobs is not None
+        else env_settings.jobs
+    )
+
     raw_guidance = _pick_cli(cli_overrides, "guidance_scale")
     guidance_scale = (
         _validate_float_range(raw_guidance, name="guidance_scale", low=0.0, high=20.0)
@@ -1130,6 +1150,7 @@ def resolve_config(
         bg_music_db=bg_music_db,
         target_lufs=target_lufs,
         num_step=num_step,
+        jobs=jobs,
         guidance_scale=guidance_scale,
         seed=seed,
         normalize_text=normalize_text,

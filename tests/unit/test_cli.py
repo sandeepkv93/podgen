@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 from click.testing import CliRunner
 
@@ -1298,3 +1299,135 @@ def test_cli_generate_turns_chapter_turn_seed_and_lexicon(tmp_path: Path) -> Non
         )
         assert res_bad_ts.exit_code == 1
         assert json.loads(res_bad_ts.stdout)["error_type"] == "ConfigurationError"
+
+
+def _write_jobs_script(tmp_path: Path) -> Path:
+    script = tmp_path / "jobs.txt"
+    script.write_text(
+        "Alex: First line for the parallel jobs flag test.\n"
+        "Ben: Second line for the parallel jobs flag test.\n"
+        "Alex: Third line for the parallel jobs flag test.\n"
+        "Ben: Fourth line for the parallel jobs flag test.\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _spy_resolved_jobs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    import podgen.pipeline as pipeline_mod
+
+    seen: list[int] = []
+    orig_resolve = pipeline_mod.resolve_config
+
+    def _spy(*args: object, **kwargs: object) -> object:
+        resolved = orig_resolve(*args, **kwargs)  # type: ignore[arg-type]
+        seen.append(resolved.jobs)
+        return resolved
+
+    monkeypatch.setattr(pipeline_mod, "resolve_config", _spy)
+    return seen
+
+
+def test_cli_generate_jobs_flag_end_to_end_and_precedence_over_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PODGEN_JOBS", raising=False)
+    script = _write_jobs_script(tmp_path)
+    seen = _spy_resolved_jobs(monkeypatch)
+    runner = CliRunner()
+
+    def invoke(*extra: str, name: str) -> object:
+        return runner.invoke(
+            cli,
+            [
+                "generate",
+                str(script),
+                "--provider",
+                "fake",
+                "--no-cache",
+                "-o",
+                str(tmp_path / f"{name}.wav"),
+                *extra,
+            ],
+        )
+
+    # Omitted flag, no env -> default 1.
+    res = invoke(name="default")
+    assert res.exit_code == 0, res.output  # type: ignore[attr-defined]
+    assert seen[-1] == 1
+
+    # Explicit flag is honored and produces valid audio with the concurrency-capable fake provider.
+    res = invoke("--jobs", "4", name="flag")
+    assert res.exit_code == 0, res.output  # type: ignore[attr-defined]
+    assert seen[-1] == 4
+    assert (tmp_path / "flag.wav").is_file()
+
+    # Env is honored when the flag is omitted (omitted flag must not override env).
+    monkeypatch.setenv("PODGEN_JOBS", "3")
+    res = invoke(name="env")
+    assert res.exit_code == 0, res.output  # type: ignore[attr-defined]
+    assert seen[-1] == 3
+
+    # Explicit CLI flag overrides env.
+    res = invoke("--jobs", "2", name="override")
+    assert res.exit_code == 0, res.output  # type: ignore[attr-defined]
+    assert seen[-1] == 2
+    res = invoke("--jobs", "1", name="override1")
+    assert res.exit_code == 0, res.output  # type: ignore[attr-defined]
+    assert seen[-1] == 1
+
+
+@pytest.mark.parametrize("bad_value", ["0", "33", "-1", "abc", "1.5"])
+def test_cli_generate_rejects_invalid_jobs_flag(tmp_path: Path, bad_value: str) -> None:
+    script = _write_jobs_script(tmp_path)
+    res = CliRunner().invoke(
+        cli,
+        ["generate", str(script), "--provider", "fake", "--jobs", bad_value, "-o", "x.wav"],
+    )
+    assert res.exit_code == 2
+    assert "--jobs" in res.output
+    assert not (tmp_path / "x.wav").exists()
+
+
+@pytest.mark.parametrize("bad_env", ["0", "33", "abc"])
+def test_cli_generate_invalid_podgen_jobs_env_exits_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_env: str
+) -> None:
+    monkeypatch.setenv("PODGEN_JOBS", bad_env)
+    script = _write_jobs_script(tmp_path)
+    out_wav = tmp_path / "bad_env.wav"
+    res = CliRunner().invoke(
+        cli, ["generate", str(script), "--provider", "fake", "-o", str(out_wav)]
+    )
+    assert res.exit_code != 0
+    assert "PODGEN_JOBS" in res.output
+    assert not out_wav.exists()
+
+
+def test_cli_generate_dry_run_accepts_jobs_and_does_not_synthesize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from podgen import FakeTTSProvider
+
+    monkeypatch.delenv("PODGEN_JOBS", raising=False)
+    script = _write_jobs_script(tmp_path)
+
+    def _forbid_synth(self: FakeTTSProvider, *args: object, **kwargs: object) -> object:
+        raise AssertionError("Dry-run must not synthesize.")
+
+    monkeypatch.setattr(FakeTTSProvider, "synthesize", _forbid_synth)
+    res = CliRunner().invoke(
+        cli,
+        ["generate", str(script), "--provider", "fake", "--dry-run", "--json", "--jobs", "4"],
+    )
+    assert res.exit_code == 0, res.output
+    plan = json.loads(res.stdout)
+    assert plan["provider"] == "fake"
+    assert len(plan["turns"]) == 4
+    assert "jobs" not in plan
+
+    bad = CliRunner().invoke(
+        cli, ["generate", str(script), "--provider", "fake", "--dry-run", "--jobs", "0"]
+    )
+    assert bad.exit_code == 2

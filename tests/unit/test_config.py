@@ -129,6 +129,29 @@ class TestPodgenSettingsAndEnvLoading:
         with pytest.raises(ConfigurationError, match=env_var):
             PodgenSettings.from_env({env_var: bad_val})
 
+    def test_jobs_defaults_to_one_and_parses_podgen_jobs_env(self) -> None:
+        assert PodgenSettings.from_env({}).jobs == 1
+        assert PodgenSettings().jobs == 1
+        assert PodgenSettings.from_env({"PODGEN_JOBS": "4"}).jobs == 4
+        assert PodgenSettings.from_env({"PODGEN_JOBS": "1"}).jobs == 1
+        assert PodgenSettings.from_env({"PODGEN_JOBS": "32"}).jobs == 32
+        assert PodgenSettings.from_env({"PODGEN_JOBS": "  "}).jobs == 1
+
+    @pytest.mark.parametrize("bad_val", ["0", "-1", "33", "abc", "1.5", "2.0", "true"])
+    def test_invalid_podgen_jobs_env_raises_configuration_error(self, bad_val: str) -> None:
+        with pytest.raises(ConfigurationError, match="PODGEN_JOBS"):
+            PodgenSettings.from_env({"PODGEN_JOBS": bad_val})
+
+    @pytest.mark.parametrize("bad_jobs", [0, -3, 33, True, False, 2.0, "4", None])
+    def test_direct_podgen_settings_rejects_invalid_jobs(self, bad_jobs: object) -> None:
+        with pytest.raises(ConfigurationError, match="PODGEN_JOBS"):
+            PodgenSettings(jobs=bad_jobs)  # type: ignore[arg-type]
+
+    def test_podgen_jobs_loaded_from_dotenv(self, tmp_path: Path, clean_podgen_env: None) -> None:
+        dotenv_file = tmp_path / ".env"
+        dotenv_file.write_text("PODGEN_JOBS=6\n", encoding="utf-8")
+        assert load_settings(dotenv_path=dotenv_file).jobs == 6
+
     def test_deprecated_env_fallbacks_warn_and_are_overridden_by_primary(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -640,3 +663,20 @@ class TestSixLevelPrecedenceResolution:
         )
         loaded = load_voices_file(cast_file)
         assert loaded == {"voices": VoiceProfile(mode="design", preset="host_male")}
+
+    def test_jobs_precedence_cli_over_env_over_default_and_validation(self) -> None:
+        script = ParsedScript(
+            metadata=EpisodeMetadata(),
+            voices={},
+            items=(ScriptTurn(speaker="Alex", text="Hi", line_no=1),),
+        )
+        assert resolve_config({}, script, PodgenSettings()).jobs == 1
+        assert resolve_config({"jobs": None}, script, PodgenSettings(jobs=2)).jobs == 2
+        assert resolve_config({}, script, PodgenSettings(jobs=2)).jobs == 2
+        assert resolve_config({"jobs": 3}, script, PodgenSettings(jobs=2)).jobs == 3
+        assert resolve_config({"jobs": 32}, script, PodgenSettings()).jobs == 32
+        assert resolve_config({"jobs": 1}, script, PodgenSettings(jobs=8)).jobs == 1
+
+        for bad_jobs in (0, -1, 33, True, False, 2.5, 4.0, "4"):
+            with pytest.raises(ConfigurationError, match="jobs"):
+                resolve_config({"jobs": bad_jobs}, script, PodgenSettings())
