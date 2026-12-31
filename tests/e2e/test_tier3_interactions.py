@@ -382,8 +382,10 @@ def test_t3_cache_turn7_edit_reuses_prompt_and_turn1_6(run_podgen, tmp_path: Pat
     assert len(r1_pts) == 1
 
     past_ts = 1_700_000_000.0
+    inodes: dict[Path, int] = {}
     for f in list(turns_dir.iterdir()) + list(prompts_dir.iterdir()):
         os.utime(f, (past_ts, past_ts))
+        inodes[f] = f.stat().st_ino
 
     # Edit Turn 7 only
     turns[6] = "Alex: Turn 7 has brand new edited dialogue text for Run two."
@@ -404,8 +406,8 @@ def test_t3_cache_turn7_edit_reuses_prompt_and_turn1_6(run_podgen, tmp_path: Pat
     r2_wavs = sorted(turns_dir.glob("*.wav"))
     assert len(r2_wavs) == 9  # 8 old + 1 new for Turn 7
     # Prompt .pt and untouched 7 turn WAVs keep backdated mtime
-    assert r1_pts[0].stat().st_mtime == pytest.approx(past_ts, abs=1.0)
-    untouched = [w for w in r1_wavs if w.stat().st_mtime == pytest.approx(past_ts, abs=1.0)]
+    assert r1_pts[0].stat().st_ino == inodes[r1_pts[0]]
+    untouched = [w for w in r1_wavs if w.stat().st_ino == inodes[w]]
     assert len(untouched) >= 7
 
 
@@ -443,8 +445,10 @@ def test_t3_cache_turn0_insertion_with_new_speaker_cara(run_podgen, tmp_path: Pa
     assert len(r1_pts) == 2
 
     past_ts = 1_700_000_000.0
+    inodes: dict[Path, int] = {}
     for f in list(turns_dir.iterdir()) + list(prompts_dir.iterdir()):
         os.utime(f, (past_ts, past_ts))
+        inodes[f] = f.stat().st_ino
 
     # Insert new Turn 0 by new speaker Cara
     new_lines = ["Cara: Brand new opening announcement from Cara!", *base_lines]
@@ -472,7 +476,7 @@ def test_t3_cache_turn0_insertion_with_new_speaker_cara(run_podgen, tmp_path: Pa
     assert len(list(turns_dir.glob("*.wav"))) == 5
     assert len(list(prompts_dir.glob("*.pt"))) == 3
     for f in r1_wavs + r1_pts:
-        assert f.stat().st_mtime == pytest.approx(past_ts, abs=1.0)
+        assert f.stat().st_ino == inodes[f]
 
 
 def test_t3_cache_ref_audio_byte_edit_invalidates_prompt_and_turns(
@@ -551,8 +555,10 @@ def test_t3_cache_prompt_pt_deletion_recovery(run_podgen, tmp_path: Path) -> Non
     r1_wavs = sorted(turns_dir.glob("*.wav"))
     assert len(r1_wavs) == 4
     past_ts = 1_700_000_000.0
+    inodes: dict[Path, int] = {}
     for f in turns_dir.iterdir():
         os.utime(f, (past_ts, past_ts))
+        inodes[f] = f.stat().st_ino
 
     # Delete .pt prompt files while keeping turns/ intact
     for p in prompts_dir.iterdir():
@@ -576,7 +582,7 @@ def test_t3_cache_prompt_pt_deletion_recovery(run_podgen, tmp_path: Path) -> Non
 
     # Prompt .pt was recreated and Turns 1..3 WAVs were NOT re-synthesized
     assert len(list(prompts_dir.glob("*.pt"))) == 1
-    untouched = [w for w in r1_wavs if w.stat().st_mtime == pytest.approx(past_ts, abs=1.0)]
+    untouched = [w for w in r1_wavs if w.stat().st_ino == inodes[w]]
     assert len(untouched) >= 3
     assert read_audio_file(out2).duration_s > 2.0
 

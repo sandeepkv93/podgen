@@ -24,7 +24,7 @@ from podgen.audio import (
     master_audio_with_stats,
     measure_ebu_r128_metrics,
 )
-from podgen.cache import CacheStats, PodgenCache
+from podgen.cache import CachePruneResult, CacheStats, PodgenCache
 from podgen.config import (
     BUILTIN_PRESET_NAMES,
     DEFAULT_AUTO_CYCLE,
@@ -141,6 +141,7 @@ __all__ = [
     "AudioProcessingError",
     "AudioQCReport",
     "CacheError",
+    "CachePruneResult",
     "CacheStats",
     "ChannelsOption",
     "ChapterItem",
