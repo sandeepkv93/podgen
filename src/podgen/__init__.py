@@ -124,7 +124,7 @@ from podgen.tts import (
     get_provider_capabilities,
 )
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 logging.getLogger("podgen").addHandler(logging.NullHandler())
 

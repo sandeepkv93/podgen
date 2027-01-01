@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "podgen"
-version = "2.1.0"
+version = "2.2.0"
 description = "Multi-speaker AI podcast generator powered by OmniVoice TTS with broadcast EBU R128 mastering"
 readme = "README.md"
 license = { text = "MIT" }

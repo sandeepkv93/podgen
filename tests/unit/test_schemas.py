@@ -564,7 +564,7 @@ class TestPackagingAndDistribution:
             assert deps_match is not None
             deps = re.findall(r'"([^"]+)"', deps_match.group(1))
 
-        assert version == "2.1.0"
+        assert version == "2.2.0"
         dep_names = {
             dep.split(">=")[0].split("<")[0].split("==")[0].strip().lower() for dep in deps
         }
