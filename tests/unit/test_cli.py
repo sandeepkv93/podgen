@@ -302,7 +302,7 @@ def test_subprocess_import_purity_and_cli_version(tmp_path: Path, repo_root: Pat
         check=False,
     )
     assert proc_api.returncode == 0, proc_api.stderr
-    assert proc_api.stdout.strip() == __version__ == "2.1.0"
+    assert proc_api.stdout.strip() == __version__ == "2.2.0"
 
     # 2. `podgen validate`, `podgen voices`, and `podgen schema` never import torch or omnivoice
     script = repo_root / "example_script.txt"

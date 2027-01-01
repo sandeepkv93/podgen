@@ -1901,7 +1901,7 @@ def test_lexicon_integration_transforms_tts_preserves_transcripts_and_surgical_c
 
 
 def test_v21_public_reexports_and_version() -> None:
-    assert podgen.__version__ == "2.1.0"
+    assert podgen.__version__ == "2.2.0"
     for sym in (
         "apply_lexicon",
         "load_lexicon_file",
