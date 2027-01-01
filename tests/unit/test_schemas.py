@@ -588,17 +588,10 @@ class TestPackagingAndDistribution:
         assert triggers["push"]["tags"] == ["v*"]
 
         jobs = parsed["jobs"]
-        assert {"build-and-verify", "publish-pypi", "github-release"} <= set(jobs.keys())
-
-        pypi_job = jobs["publish-pypi"]
-        assert pypi_job["needs"] == "build-and-verify"
-        assert pypi_job["environment"] == "pypi"
-        assert pypi_job["permissions"] == {"id-token": "write"}
-        assert "refs/tags/v" in pypi_job["if"]
-        assert any(
-            step.get("uses") == "pypa/gh-action-pypi-publish@release/v1"
-            for step in pypi_job["steps"]
-        )
+        assert {"build-and-verify", "github-release"} <= set(jobs.keys())
+        # GitHub releases only: the PyPI name podgen belongs to an
+        # unrelated project, so there is deliberately no publish job.
+        assert "publish-pypi" not in jobs
 
         gh_job = jobs["github-release"]
         assert gh_job["needs"] == "build-and-verify"
